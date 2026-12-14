@@ -100,3 +100,50 @@ class PagingTests(SimpleTestCase):
         timeouts = [request.extensions["timeout"]["read"] for request in requests]
         self.assertEqual(timeouts, [5.0, 2.0])
         self.assertEqual(failure_reason(raised.exception), "timeout")
+
+    def test_duplicate_names_and_empty_intermediate_pages_are_invalid(self):
+        item = {"name": "live/main", "available": True}
+        for pages in (
+            [[item], [item]],
+            [[item, item]],
+            [[item], [], [{"name": "other", "available": True}]],
+        ):
+            client, _ = media_server(pages)
+            with self.subTest(pages=pages), client, self.assertRaises(MediaMTXSchemaError):
+                MediaMTXClient(client).list_active_paths()
+
+    def test_page_and_item_counts_must_remain_consistent(self):
+        for changed in ({"itemCount": 1}, {"pageCount": 1}, {"pageCount": 0}, {"itemCount": 3}):
+
+            def answer(request, change=changed):
+                number = int(request.url.params["page"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "itemCount": 2,
+                        "pageCount": 2,
+                        "items": [{"name": str(number)}],
+                        **(change if number else {}),
+                    },
+                )
+
+            with (
+                self.subTest(changed=changed),
+                httpx.Client(
+                    base_url="https://media.example/", transport=httpx.MockTransport(answer)
+                ) as client,
+                self.assertRaises(MediaMTXSchemaError),
+            ):
+                MediaMTXClient(client).list_configured_paths()
+
+    def test_empty_listing_is_valid(self):
+        for pages in ([], [[]]):
+            client, _ = media_server(pages)
+            with self.subTest(pages=pages), client:
+                self.assertEqual(MediaMTXClient(client).list_active_paths(), [])
+
+    def test_a_late_final_page_is_not_a_complete_check(self):
+        now = [0]
+        client, _ = media_server([[{"name": "live/main"}]], on_request=lambda _: now.append(6))
+        with client, self.assertRaises(httpx.TimeoutException):
+            MediaMTXClient(client, clock=lambda: now[-1]).list_configured_paths(deadline=5)

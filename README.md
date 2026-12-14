@@ -13,7 +13,15 @@ from the stream list and unhide them; hiding a channel does not restrict playbac
 the media server. They can delete channels with the list's bulk action, while a
 recent, successful check of the media server confirms that their paths are gone
 and no other check is under way. Hidden channels have to be unhidden first, as the
-check leaves them out.
+check leaves them out. After unhiding a channel, wait for a successful check
+that included it before trying to delete it. Incomplete listings, a missing
+health record and older snapshots cannot confirm absence.
+
+When upgrading, block stream list action submissions at the private ingress
+(POST to `/admin/catalog/stream/`) before changing workers or web replicas.
+Keep this restriction until all replicas have been updated and the status
+worker has completed a successful check. Restore it before rolling back and
+keep it in place while any old replica remains. Leave the shared cache intact.
 A channel that hasn't been live for `STREAM_HIDE_OFFLINE_AFTER_DAYS` days (14 by
 default, 0 keeps every channel) leaves the catalog; its page and address stay.
 
@@ -80,12 +88,20 @@ from publishers, runs with `config.settings.capture`: no database, and only
 A check of the media server has `MEDIAMTX_RECONCILE_BUDGET_SECONDS` (six) in all,
 however many pages of paths it reads, and ends before Celery stops the task. Each thumbnail scan queues at most
 `STREAM_THUMBNAIL_CAPTURES_PER_SCAN` captures (3 by default, what one capture worker
-manages between scans), the oldest thumbnails first. `manage.py check` refuses
+manages between scans). Only the age of a captured frame determines whether
+it needs refreshing. Among due channels, the least recently captured or
+dispatched goes first, so that a broken stream cannot monopolize the worker.
+With 48 continuously due channels at the default capacity, a full rotation
+takes at least four minutes. `manage.py check` refuses
 addresses without a supported scheme and durations that contradict each other; the
 timing settings and how they relate are described in `config/settings/base.py`.
 
-Catalog and channel pages check the status every ten seconds. The catalog reloads
-when a channel appears or goes away, or when a fresh status check reports a change.
+Catalog and channel pages check the status every ten seconds. The grid checks
+`/catalog-state/` for changes to visible channels and their cards. It reloads
+when a channel appears or goes away, or when a fresh status check reports a
+card change. Other clients can continue to use `/api/v1/streams/`. Roll out
+the new route on all replicas before switching the page and its hashed script
+together. Roll them back together and leave the route available to open tabs.
 A channel page reloads only for a status change that a fresh check confirms, so
 playback continues while the status source is briefly unavailable, for example
 during a Redis restart. A new display name appears in place; a new description

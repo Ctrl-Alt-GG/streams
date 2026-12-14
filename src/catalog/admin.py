@@ -101,6 +101,12 @@ class StreamAdmin(admin.ModelAdmin):
                 "Unhide them, then delete them after the next check."
             )
             self.message_user(request, message % _names(groups.hidden), messages.WARNING)
+        if groups.excluded:
+            message = _(
+                "Kept because they were left out of the last check: %(names)s. "
+                "Wait for another successful check before deleting them."
+            )
+            self.message_user(request, message % _names(groups.excluded), messages.WARNING)
 
     def has_add_permission(self, request) -> bool:
         return False

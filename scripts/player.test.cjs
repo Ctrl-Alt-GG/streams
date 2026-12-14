@@ -60,15 +60,16 @@ test('native HLS retries replace listeners and resume after bfcache navigation',
   player.handlers.get('error')();
   assert.equal(player.clock.pending.at(-1).delay, 2000);
   player.clock.runNext();
-  assert.equal(player.handlers.size, 2);
-  assert.equal(player.handlers.get('loadedmetadata'), firstReady);
+  assert.ok(player.handlers.has('loadedmetadata') && player.handlers.has('error'));
+  firstReady();
+  assert.equal(player.media.playCount, 0);
   player.handlers.get('error')();
   assert.equal(player.clock.pending.at(-1).delay, 4000);
   player.lifecycle.dispatch('pagehide');
   assert.equal(player.clock.pending.length, 0);
   player.handlers.clear();
   player.lifecycle.dispatch('pageshow', { persisted: true });
-  assert.equal(player.handlers.size, 2);
+  assert.ok(player.handlers.has('loadedmetadata') && player.handlers.has('error'));
 });
 
 test('audio that failed plays on once the stream is back, without reloading the page', () => {
@@ -134,4 +135,71 @@ test('leaving the page cancels a retry that is waiting', () => {
   player.lifecycle.dispatch('pagehide');
   assert.equal(player.clock.pending.length, 0);
   assert.equal(player.instances.length, 1);
+});
+
+for (const hls of [true, false]) {
+  test(`${hls ? 'hls.js' : 'native'} backs off until playback actually advances`, () => {
+    const { instances, handlers, clock, media } = playerHarness(!hls, { hls, video: true });
+    const ready = () => hls
+      ? instances.at(-1).events.get('manifest')
+      : handlers.get('loadedmetadata');
+    const fail = () => hls
+      ? instances.at(-1).events.get('error')(null, { fatal: true, type: 'network' })
+      : handlers.get('error')();
+    media.currentTime = 0;
+    media.paused = false;
+    const staleReady = ready();
+    for (const delay of [2000, 4000, 8000, 16000, 30000, 30000]) {
+      ready()();
+      fail();
+      assert.equal(clock.pending.length, 1);
+      assert.equal(clock.pending[0].delay, delay);
+      clock.runNext();
+    }
+    const playCount = media.playCount;
+    staleReady();
+    assert.equal(media.playCount, playCount);
+    ready()();
+    handlers.get('playing')();
+    media.seeking = true;
+    media.currentTime = 30;
+    handlers.get('timeupdate')();
+    media.seeking = false;
+    handlers.get('seeked')();
+    handlers.get('timeupdate')();
+    const staleUpdate = handlers.get('timeupdate');
+    fail();
+    assert.equal(clock.pending[0].delay, 30000);
+    clock.runNext();
+    ready()();
+    handlers.get('playing')();
+    media.currentTime = 31;
+    staleUpdate();
+    fail();
+    assert.equal(clock.pending[0].delay, 30000);
+    clock.runNext();
+    ready()();
+    handlers.get('playing')();
+    media.currentTime += 1;
+    handlers.get('timeupdate')();
+    fail();
+    assert.equal(clock.pending[0].delay, 2000);
+  });
+}
+
+test('a replaced player cannot interrupt the single video fallback', () => {
+  const { instances, clock, lifecycle } = playerHarness(false, { hls: true, video: true });
+  const fatal = { fatal: true, type: 'media' };
+  const failed = instances[0];
+  failed.levels = [{ url: ['video.m3u8'] }];
+  failed.events.get('error')(null, fatal);
+  assert.equal(instances[1].source, 'video.m3u8');
+  failed.events.get('error')(null, fatal);
+  assert.equal(clock.pending.length, 0);
+  instances[1].events.get('error')(null, fatal);
+  assert.equal(instances.length, 2);
+  assert.equal(clock.pending.length, 1);
+  lifecycle.dispatch('pagehide');
+  instances[1].events.get('error')(null, fatal);
+  assert.equal(clock.pending.length, 0);
 });

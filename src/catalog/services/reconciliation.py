@@ -68,7 +68,8 @@ def observe(
         for path in configured_paths
         if not path.name.startswith("~") and path.name not in _SETTINGS_PATHS
     )
-    names.difference_update(BlockedPath.objects.values_list("path_name", flat=True))
+    excluded = set(BlockedPath.objects.values_list("path_name", flat=True))
+    names.difference_update(excluded)
     unsafe_names = {name for name in names if not is_safe_path(name)}
     if unsafe_names:
         logger.warning("mediamtx_unsafe_paths_skipped count=%d", len(unsafe_names))
@@ -80,16 +81,13 @@ def observe(
         paths[name] = (
             PathObservation(
                 available=path.available,
-                available_time=path.available_time,
                 online=path.online,
-                online_time=path.online_time,
                 tracks=tuple(path.tracks2),
-                conf_name=path.conf_name,
             )
             if path
-            else PathObservation(available=False, online=False, conf_name=name)
+            else PathObservation(available=False, online=False)
         )
-    return Observation(observed_at=observed_at, paths=paths)
+    return Observation(observed_at=observed_at, paths=paths, excluded_paths=excluded | unsafe_names)
 
 
 def record_observation(observation: Observation) -> None:
@@ -98,20 +96,28 @@ def record_observation(observation: Observation) -> None:
     others, which are the media kind and when the path was last live. It writes nothing else, so
     the organizers' fields keep what they saved meanwhile.
     """
+    kinds = {name: media_kind_from_tracks(path.tracks) for name, path in observation.paths.items()}
     live_names = [name for name, path in observation.paths.items() if path.available]
     with transaction.atomic():
-        Stream.objects.bulk_create(
-            [Stream(path_name=name) for name in observation.paths], ignore_conflicts=True
-        )
+        records = Stream.objects.order_by().only("id", "path_name", "media_kind")
+        streams = records.in_bulk(kinds, field_name="path_name")
+        missing = [name for name in kinds if name not in streams]
+        if missing:
+            Stream.objects.bulk_create(
+                [Stream(path_name=name, media_kind=kinds[name]) for name in missing],
+                ignore_conflicts=True,
+            )
+            # Another writer may have created one of these paths after the initial read.
+            streams.update(records.in_bulk(missing, field_name="path_name"))
+
         changed_kinds = []
-        for stream in Stream.objects.filter(path_name__in=observation.paths).only(
-            "id", "path_name", "media_kind"
-        ):
-            media_kind = media_kind_from_tracks(observation.paths[stream.path_name].tracks)
-            if media_kind != Stream.MediaKind.UNKNOWN and stream.media_kind != media_kind:
-                stream.media_kind = media_kind
+        for name, stream in streams.items():
+            kind = kinds[name]
+            if kind != Stream.MediaKind.UNKNOWN and stream.media_kind != kind:
+                stream.media_kind = kind
                 changed_kinds.append(stream)
-        Stream.objects.bulk_update(changed_kinds, ["media_kind"])
+        if changed_kinds:
+            Stream.objects.bulk_update(changed_kinds, ["media_kind"])
         Stream.objects.filter(path_name__in=live_names).update(last_seen_at=observation.observed_at)
 
 

@@ -38,7 +38,7 @@
                 <span class="size-2 rounded-full {% if stream.status == 'live' %}bg-brand-500 shadow-[0_0_0_4px_rgba(239,68,68,0.16)]{% else %}bg-zinc-500{% endif %}" aria-hidden="true"></span>{% if stream.status == "live" %}{% translate "On air" %}{% else %}{% translate "Off air" %}{% endif %}
               </p>
               <h2 class="mt-3 break-words text-2xl font-black text-white sm:text-3xl" data-stream-name>{{ stream.effective_name }}</h2>
-              <p class="mt-2 text-sm text-zinc-300">{% if stream.status == "live" %}{% translate "Live audio stream" %}{% else %}{% translate "This station is offline" %}{% endif %}</p>
+              <p class="mt-2 text-sm text-zinc-300">{% if stream.status == "live" %}{% translate "Live audio stream" %}{% elif stream.status == "offline" %}{% translate "This station is offline" %}{% else %}{% translate "Status cannot be confirmed" %}{% endif %}</p>
               <div class="mt-6 flex h-14 items-center gap-1.5 overflow-hidden rounded-md bg-black/25 px-4 {% if stream.status != 'live' %}opacity-35{% endif %}" aria-hidden="true">
                 <span class="h-3 w-1.5 rounded-full bg-white/35"></span>
                 <span class="h-7 w-1.5 rounded-full bg-white/55"></span>

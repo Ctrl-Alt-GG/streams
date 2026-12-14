@@ -1,4 +1,5 @@
-from collections.abc import Callable, Iterable
+import json
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -26,52 +27,30 @@ from catalog.services.thumbnails import (
     offline_thumbnail_url,
 )
 
-_STREAM_EMOJIS = (
-    "🎮",
-    "🕹️",
-    "👾",
-    "🚀",
-    "🌟",
-    "🔥",
-    "🎧",
-    "🎤",
-    "🎬",
-    "🏆",
-    "⚡",
-    "🌈",
-    "💎",
-    "🧩",
-    "🎲",
-    "🪄",
-)
-
-
 StreamStatus = Literal["live", "offline", "unknown"]
 
 
 @dataclass(frozen=True, slots=True)
-class StreamProjection:
+class StreamCard:
     id: str
+    effective_name: str
+    status: StreamStatus
+    audio_only: bool
+    tracks: tuple[MediaTrack, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamProjection(StreamCard):
     path_name: str
     display_name: str
     description: str
-    effective_name: str
-    status: StreamStatus
     available: bool | None
     online: bool | None
-    audio_only: bool
-    tracks: tuple[MediaTrack, ...]
     observed_at: str | None
     stale: bool
     watch_url: str
     thumbnail_url: str
     hls_url: str | None
-
-    @property
-    def emoji(self) -> str:
-        digest = sha256(self.path_name.encode()).digest()
-        index = int.from_bytes(digest[:8], byteorder="big") % len(_STREAM_EMOJIS)
-        return _STREAM_EMOJIS[index]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +68,30 @@ class CatalogProjection:
 
 
 # What a projection reads of a stream.
-_PROJECTED_FIELDS = ("id", "path_name", "display_name", "description", "media_kind")
+_CARD_FIELDS = ("id", "path_name", "display_name", "media_kind")
+
+
+def catalog_state(status: SourceStatus, streams: Iterable[StreamCard]) -> dict[str, str]:
+    """Describe the cards on screen, independently of live-first ordering and source age."""
+
+    def digest(values: list) -> str:
+        return sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+    cards = []
+    for stream in sorted(streams, key=lambda item: item.id):
+        # Match track_summary in partials.html, including its precedence for video dimensions.
+        tracks = [
+            (track.codec, track.width, track.height)
+            if track.width and track.height
+            else (track.codec, track.sample_rate)
+            for track in stream.tracks
+        ]
+        cards.append((stream.id, stream.effective_name, stream.status, stream.audio_only, tracks))
+    return {
+        "source": status,
+        "membership": digest([card[0] for card in cards]),
+        "cards": digest(cards),
+    }
 
 
 def stream_status(path_name: str, observation: Observation | None) -> StreamStatus:
@@ -119,17 +121,30 @@ class CatalogService:
         STREAM_HIDE_OFFLINE_AFTER_DAYS is left out, unless `include_unseen`; its own page stays.
         """
         state = self._read_state()
+        source = self._source(state)
+        records = self._listed(state.observation, (*_CARD_FIELDS, "description"), include_unseen)
+        streams = (
+            self._project(record, state.observation, source, public_urls=public_urls)
+            for record in records
+        )
+        return CatalogProjection(source, tuple(sorted(streams, key=self._sort_key)))
+
+    def grid_state(self) -> dict[str, str]:
+        state = self._read_state()
+        records = self._listed(state.observation, _CARD_FIELDS)
+        return catalog_state(
+            state.status, (self._card(record, state.observation) for record in records)
+        )
+
+    def _listed(
+        self, observation: Observation | None, fields: tuple[str, ...], include_unseen: bool = False
+    ) -> Iterator[Stream]:
         records = self._visible_records()
         if not include_unseen:
-            records = self._recently_seen(records, state.observation)
-        streams = [
-            self._project(record, state, public_urls=public_urls)
-            for record in records.only(*_PROJECTED_FIELDS)
-            if is_safe_path(record.path_name)
-        ]
-        return CatalogProjection(
-            source=self._source(state), streams=tuple(sorted(streams, key=self._sort_key))
-        )
+            records = self._recently_seen(records, observation)
+        for record in records.order_by().only(*fields):
+            if is_safe_path(record.path_name):
+                yield record
 
     def statuses(self, records: Iterable[Stream]) -> dict[Any, StreamStatus]:
         """Whether each of `records` is live, by primary key, without projecting them."""
@@ -143,7 +158,8 @@ class CatalogService:
         if not is_safe_path(record.path_name):
             raise Stream.DoesNotExist
         state = self._read_state()
-        return self._source(state), self._project(record, state, public_urls=public_urls)
+        source = self._source(state)
+        return source, self._project(record, state.observation, source, public_urls=public_urls)
 
     @staticmethod
     def _visible_records() -> QuerySet[Stream]:
@@ -181,40 +197,54 @@ class CatalogService:
             failure_count=state.failure_count,
         )
 
-    def _project(
-        self, record: Stream, state: ObservationState, *, public_urls: bool
-    ) -> StreamProjection:
-        observation = state.observation
+    @staticmethod
+    def _card(record: Stream, observation: Observation | None) -> StreamCard:
         path = observation.path(record.path_name) if observation is not None else None
-        status = stream_status(record.path_name, observation)
-        audio_only = effective_media_kind(record.media_kind, path) == "audio"
+        return StreamCard(
+            id=str(record.pk),
+            effective_name=record.effective_name,
+            status=stream_status(record.path_name, observation),
+            audio_only=effective_media_kind(record.media_kind, path) == "audio",
+            tracks=path.tracks if path is not None else (),
+        )
+
+    def _project(
+        self,
+        record: Stream,
+        observation: Observation | None,
+        source: SourceProjection,
+        *,
+        public_urls: bool,
+    ) -> StreamProjection:
+        card = self._card(record, observation)
+        path = observation.path(record.path_name) if observation is not None else None
         watch_path = reverse("catalog:stream-detail", kwargs={"stream_id": record.id})
         watch_url = self._catalog_url(watch_path, public=public_urls)
-        if audio_only:
+        if card.audio_only:
             thumbnail_url = audio_thumbnail_url(record.path_name, public=public_urls)
-        elif status == "live":
+        elif card.status == "live":
             thumbnail_path = reverse("catalog:stream-thumbnail", kwargs={"stream_id": record.id})
             thumbnail_url = self._catalog_url(thumbnail_path, public=public_urls)
-        elif status == "offline":
+        elif card.status == "offline":
             thumbnail_url = offline_thumbnail_url(public=public_urls)
         else:
             thumbnail_url = fallback_thumbnail_url(record.path_name, public=public_urls)
         return StreamProjection(
-            id=str(record.id),
+            id=card.id,
             path_name=record.path_name,
             display_name=record.display_name,
             description=record.description,
-            effective_name=record.effective_name,
-            status=status,
-            available=None if observation is None else status == "live",
+            effective_name=card.effective_name,
+            status=card.status,
+            available=None if observation is None else card.status == "live",
             online=None if observation is None else (path.online if path is not None else False),
-            audio_only=audio_only,
-            tracks=path.tracks if path is not None else (),
-            observed_at=self._source(state).observed_at,
-            stale=state.status != "fresh",
+            audio_only=card.audio_only,
+            tracks=card.tracks,
+            observed_at=source.observed_at,
+            stale=source.status != "fresh",
             watch_url=watch_url,
             thumbnail_url=thumbnail_url,
-            hls_url=build_hls_url(record.path_name) if status == "live" else None,
+            hls_url=build_hls_url(record.path_name) if card.status == "live" else None,
         )
 
     @staticmethod

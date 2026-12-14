@@ -1,5 +1,5 @@
 from django.conf import settings
-from django.http import Http404, HttpResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils.cache import patch_cache_control
@@ -8,7 +8,7 @@ from django.views.decorators.http import conditional_page, require_safe
 
 from catalog.guides import get_publishing_configuration
 from catalog.models import Stream
-from catalog.services.catalog import CatalogService
+from catalog.services.catalog import CatalogService, catalog_state
 from catalog.services.thumbnails import audio_thumbnail_url, fallback_thumbnail_url, get_thumbnail
 
 # The fields of a stream that the page shows, under the API's names, which catalog.js compares
@@ -28,6 +28,15 @@ def _watch_state(url, streams):
 
 
 @require_safe
+def grid_state(request):
+    response = JsonResponse(
+        CatalogService().grid_state(), json_dumps_params={"separators": (",", ":")}
+    )
+    patch_cache_control(response, no_store=True)
+    return response
+
+
+@require_safe
 def home(request):
     catalog = CatalogService().list(public_urls=False)
     return render(
@@ -35,7 +44,10 @@ def home(request):
         "catalog/home.html",
         {
             "catalog": catalog,
-            "watch_state": _watch_state(reverse("catalog-api:stream-list"), catalog.streams),
+            "watch_state": {
+                "url": reverse("catalog:catalog-state"),
+                **catalog_state(catalog.source.status, catalog.streams),
+            },
         },
     )
 

@@ -98,11 +98,8 @@ class PathObservation(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     available: bool
-    available_time: str | None = None
     online: bool | None = None
-    online_time: str | None = None
     tracks: tuple[MediaTrack, ...] = ()
-    conf_name: str | None = None
 
 
 class Observation(BaseModel):
@@ -112,6 +109,8 @@ class Observation(BaseModel):
 
     observed_at: AwareDatetime
     paths: dict[str, PathObservation]
+    # Private coverage evidence. Older workers published no exclusions, even for hidden paths.
+    excluded_paths: frozenset[str] | None = None
 
     def path(self, name: str) -> PathObservation | None:
         return self.paths.get(name)
@@ -143,10 +142,6 @@ class ObservationState:
     age_seconds: float | None
     failure_count: int
 
-    @property
-    def fresh_observation(self) -> Observation | None:
-        return self.observation if self.status == "fresh" else None
-
 
 def read_observation() -> Observation | None:
     payload = read_public_cache(OBSERVATION_KEY)
@@ -157,6 +152,22 @@ def read_observation() -> Observation | None:
     except ValidationError:
         logger.warning("catalog_observation_unreadable key=%s", OBSERVATION_KEY)
         return None
+
+
+def confirmed_observation() -> Observation | None:
+    """Only a matching pair from a completed check can confirm that a path is gone."""
+    observation = read_observation()
+    if observation is None or observation.excluded_paths is None:
+        return None
+    at = observation.observed_at
+    if not 0 <= (utc_now() - at).total_seconds() < settings.MEDIAMTX_FRESHNESS_SECONDS:
+        return None
+    # read_health() tolerates missing or corrupt health for display. Deletion needs all
+    # the fields written by record_success, including a cleared error and failure count.
+    expected = CheckHealth(last_attempt_at=at, last_success_at=at)
+    if read_public_cache(HEALTH_KEY) != expected.model_dump(mode="json"):
+        return None
+    return observation
 
 
 def publish_observation(observation: Observation) -> None:

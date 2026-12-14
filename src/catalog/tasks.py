@@ -1,5 +1,7 @@
 import logging
 from datetime import UTC, datetime
+from heapq import nsmallest
+from itertools import batched
 
 from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -11,10 +13,11 @@ from catalog.services.playback import build_hls_capture_url
 from catalog.services.reconciliation import reconcile_media_server
 from catalog.services.thumbnails import (
     capture_thumbnail,
-    delete_thumbnail,
+    delete_thumbnails,
     desired_thumbnail_kind,
+    due_thumbnails,
     get_thumbnail,
-    thumbnail_generated_at,
+    record_dispatch,
     thumbnail_lock,
     thumbnail_needs_refresh,
     write_thumbnail,
@@ -44,16 +47,6 @@ def refresh_stream_thumbnail(stream_id: str, path_name: str, media_kind: str) ->
     video that any publisher controls and therefore has no database: the stream's details come
     with the task.
     """
-    observation = read_observation()
-    if observation is None:
-        return "retained" if get_thumbnail(stream_id) is not None else "fallback"
-    desired_kind = desired_thumbnail_kind(observation, path_name, media_kind)
-    if desired_kind != "frame":
-        delete_thumbnail(stream_id)
-        return desired_kind
-    if not thumbnail_needs_refresh(stream_id):
-        return "fresh"
-
     with thumbnail_lock(stream_id) as acquired:
         if not acquired:
             return "locked"
@@ -62,7 +55,7 @@ def refresh_stream_thumbnail(stream_id: str, path_name: str, media_kind: str) ->
             return "retained" if get_thumbnail(stream_id) is not None else "fallback"
         desired_kind = desired_thumbnail_kind(observation, path_name, media_kind)
         if desired_kind != "frame":
-            delete_thumbnail(stream_id)
+            delete_thumbnails([stream_id])
             return desired_kind
         if not thumbnail_needs_refresh(stream_id):
             return "fresh"
@@ -80,12 +73,13 @@ def refresh_stream_thumbnail(stream_id: str, path_name: str, media_kind: str) ->
             )
         else:
             observation = read_observation()
-            desired_kind = desired_thumbnail_kind(observation, path_name, media_kind)
-            if observation is not None and desired_kind != "frame":
-                delete_thumbnail(stream_id)
-                return desired_kind
-            write_thumbnail(stream_id, content)
-            return "captured"
+            if observation is not None:
+                desired_kind = desired_thumbnail_kind(observation, path_name, media_kind)
+                if desired_kind != "frame":
+                    delete_thumbnails([stream_id])
+                    return desired_kind
+                write_thumbnail(stream_id, content)
+                return "captured"
 
         thumbnail = get_thumbnail(stream_id)
         return "retained" if thumbnail is not None else "fallback"
@@ -97,26 +91,35 @@ def refresh_stream_thumbnail(stream_id: str, path_name: str, media_kind: str) ->
     acks_late=True,
 )
 def refresh_stream_thumbnails() -> str:
-    """
-    Queues captures for the live video streams whose thumbnails are due, the oldest first. Only
-    as many as the capture worker manages before the next scan are queued
-    (STREAM_THUMBNAIL_CAPTURES_PER_SCAN): queued captures expire after the scan interval, and
-    with more of them the same streams would expire every time while the others never got theirs.
-    """
+    """Give each due video a turn, even when earlier tasks failed or expired."""
     observation = read_observation()
     if observation is None:
         return "queued:0"
-    oldest = datetime.min.replace(tzinfo=UTC)
-    due = []
-    for stream in Stream.objects.only("id", "path_name", "media_kind").iterator():
-        if desired_thumbnail_kind(observation, stream.path_name, stream.media_kind) != "frame":
-            delete_thumbnail(stream.id)
-        elif thumbnail_needs_refresh(stream.id):
-            due.append((thumbnail_generated_at(stream.id) or oldest, str(stream.id), stream))
-    due.sort(key=lambda entry: entry[:2])
-    for _, _, stream in due[: settings.STREAM_THUMBNAIL_CAPTURES_PER_SCAN]:
+    now = datetime.now(UTC)
+
+    def candidates():
+        records = Stream.objects.order_by().only("id", "path_name", "media_kind")
+        batch_size = 256
+        for batch in batched(records.iterator(chunk_size=batch_size), batch_size, strict=False):
+            videos = {}
+            cleanup = []
+            for stream in batch:
+                if (
+                    desired_thumbnail_kind(observation, stream.path_name, stream.media_kind)
+                    == "frame"
+                ):
+                    videos[str(stream.pk)] = stream
+                else:
+                    cleanup.append(stream.pk)
+            delete_thumbnails(cleanup)
+            for activity, stream_id in due_thumbnails(videos, now):
+                yield activity, stream_id, videos[stream_id]
+
+    selected = nsmallest(settings.STREAM_THUMBNAIL_CAPTURES_PER_SCAN, candidates())
+    for _, stream_id, stream in selected:
         refresh_stream_thumbnail.apply_async(
-            args=(str(stream.id), stream.path_name, stream.media_kind),
+            args=(stream_id, stream.path_name, stream.media_kind),
             expires=settings.STREAM_THUMBNAIL_TASK_EXPIRES_SECONDS,
         )
-    return f"queued:{min(len(due), settings.STREAM_THUMBNAIL_CAPTURES_PER_SCAN)}"
+        record_dispatch(stream_id, now, len(observation.paths))
+    return f"queued:{len(selected)}"

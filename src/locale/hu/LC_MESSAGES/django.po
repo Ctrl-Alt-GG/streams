@@ -386,3 +386,11 @@ msgstr ""
 
 msgid "Press Ctrl+C (⌘C on a Mac) to copy the selected text."
 msgstr "A kijelölt szöveg másolásához nyomd meg a Ctrl+C-t (Macen a ⌘C-t)."
+
+#, python-format
+msgid ""
+"Kept because they were left out of the last check: %(names)s. "
+"Wait for another successful check before deleting them."
+msgstr ""
+"Ezek a streamek kimaradtak a legutóbbi ellenőrzésből, ezért megmaradtak: "
+"%(names)s. Törlés előtt várd meg a következő sikeres ellenőrzést."

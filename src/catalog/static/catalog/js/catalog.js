@@ -8,25 +8,15 @@
   const maxDelayMs = 60000;
   const requestTimeoutMs = 5000;
 
-  // A status counts once a fresh source confirms it. While the source is stale or unavailable,
-  // for example during a Redis restart, streams keep their last known status or read "unknown",
-  // which says nothing about whether they are still live.
+  // Compare to the cards still on screen. Membership also changes during an outage
+  // (for example, when a channel is hidden). Other changes wait for fresh evidence.
+  const listChanged = (state, fresh) =>
+    state.membership !== initial.membership || (fresh && state.cards !== initial.cards);
 
-  // The fields of a stream that the page shows, which the server names as the API does.
-  const summary = (stream) => JSON.stringify(initial.fields.map((field) => stream[field]));
-  const shown = new Map(initial.streams.map((stream) => [stream.id, summary(stream)]));
-
-  // The home page reloads when a channel appears or goes away, and for any change a fresh source
-  // confirms.
-  const listChanged = (streams, fresh) =>
-    streams.length !== shown.size
-    || streams.some((stream) => !shown.has(stream.id))
-    || (fresh && streams.some((stream) => summary(stream) !== shown.get(stream.id)));
-
-  const shownStream = initial.streams[0] ?? {};
+  const shownStream = initial.streams?.[0] ?? {};
   let name = shownStream.effective_name;
   const rename = (newName) => {
-    document.title = document.title.replace(name, newName);
+    document.title = document.title.replace(name, () => newName);
     document.querySelectorAll("[data-stream-name]").forEach((element) => {
       element.textContent = newName;
     });
@@ -50,13 +40,18 @@
     return !hasPlayer && stream.description !== shownStream.description;
   };
 
-  // Whether an answer is the API's. Anything else is treated like an outage, rather than read as
-  // streams that went away.
-  const isCatalog = (body) =>
-    typeof body?.source?.status === "string"
-    && (onStreamPage
-      ? typeof body.result === "object" && body.result !== null
-      : Array.isArray(body.results));
+  const validDigest = (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  const validAnswer = (body) => {
+    const source = onStreamPage ? body?.source?.status : body?.source;
+    if (!["fresh", "stale", "unavailable"].includes(source)) return false;
+    if (!onStreamPage) return validDigest(body.membership) && validDigest(body.cards);
+    const stream = body.result;
+    return stream?.id === shownStream.id
+      && ["live", "offline", "unknown"].includes(stream.status)
+      && typeof stream.audio_only === "boolean"
+      && typeof stream.effective_name === "string"
+      && typeof stream.description === "string";
+  };
 
   // Each start of polling, when the page loads and when it comes back from the back/forward
   // cache, owns its timer and its request. Leaving the page stops it: its request is cancelled,
@@ -85,6 +80,7 @@
           ]);
           const response = await fetch(initial.url, { cache: "no-store", signal });
           if (current !== run) return;
+          signal.throwIfAborted();
           // The stream was hidden or deleted: the reloaded page says so.
           if (onStreamPage && response.status === 404) {
             stop();
@@ -94,17 +90,19 @@
           if (!response.ok) throw new Error("Catalog unavailable");
           const catalog = await response.json();
           if (current !== run) return;
-          if (!isCatalog(catalog)) throw new Error("Unexpected catalog answer");
-          const fresh = catalog.source.status === "fresh";
+          signal.throwIfAborted();
+          if (!validAnswer(catalog)) throw new Error("Unexpected catalog answer");
+          const source = onStreamPage ? catalog.source.status : catalog.source;
+          const fresh = source === "fresh";
           const warning = document.querySelector("[data-source-warning]");
           if (warning) {
             warning.classList.toggle("hidden", fresh);
-            warning.textContent = catalog.source.status === "stale"
+            warning.textContent = source === "stale"
               ? warning.dataset.staleMessage : warning.dataset.unavailableMessage;
           }
           const changed = onStreamPage
             ? streamChanged(catalog.result, fresh)
-            : listChanged(catalog.results, fresh);
+            : listChanged(catalog, fresh);
           if (changed) {
             stop();
             window.location.reload();

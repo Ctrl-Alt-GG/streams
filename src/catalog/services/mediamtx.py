@@ -19,19 +19,12 @@ class MediaMTXSchemaError(MediaMTXError):
 
 
 class ActivePath(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore")
 
     name: str
-    conf_name: str | None = Field(default=None, alias="confName")
     available: bool
-    available_time: str | None = Field(default=None, alias="availableTime")
     online: bool | None = None
-    online_time: str | None = Field(default=None, alias="onlineTime")
-    source: dict[str, Any] | None = None
     tracks2: MediaTracks = Field(default_factory=list)
-    readers: list[dict[str, Any]] = Field(default_factory=list)
-    inbound_bytes: int = Field(default=0, alias="inboundBytes", ge=0)
-    outbound_bytes: int = Field(default=0, alias="outboundBytes", ge=0)
 
 
 class ConfiguredPath(BaseModel):
@@ -43,8 +36,8 @@ class ConfiguredPath(BaseModel):
 class Page(BaseModel):
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
-    item_count: int = Field(alias="itemCount", ge=0)
-    page_count: int = Field(alias="pageCount", ge=0)
+    item_count: int = Field(alias="itemCount", ge=0, strict=True)
+    page_count: int = Field(alias="pageCount", ge=0, strict=True)
     items: list[dict[str, Any]]
 
 
@@ -107,13 +100,15 @@ class MediaMTXClient:
     def _paginate(
         self, endpoint: str, item_type: type[ItemT], deadline: float | None
     ) -> Iterator[ItemT]:
+        page_size = 100
         page_number = 0
         seen: dict[str, ItemT] = {}
+        totals = None
         while True:
             timeout = self._request_timeout(deadline)
             response = self._client.get(
                 endpoint,
-                params={"page": page_number, "itemsPerPage": 100},
+                params={"page": page_number, "itemsPerPage": page_size},
                 **({"timeout": timeout} if timeout is not None else {}),
             )
             response.raise_for_status()
@@ -125,18 +120,30 @@ class MediaMTXClient:
                     "The streaming service returned an invalid list response."
                 ) from error
 
-            if page.page_count == 0 and page.items:
-                raise MediaMTXSchemaError("The streaming service returned items with zero pages.")
-            if page.page_count and page_number >= page.page_count:
-                break
-
+            if deadline is not None and self._clock() >= deadline:
+                raise httpx.TimeoutException("The check of the media server ran out of time.")
+            if totals is None:
+                totals = page.item_count, page.page_count
+            if totals != (page.item_count, page.page_count):
+                raise MediaMTXSchemaError("Path totals changed between pages.")
+            if page.item_count == 0 and not page.items and page.page_count <= 1:
+                return
+            if not (
+                0 < page.page_count <= page.item_count <= page_size * page.page_count
+                and 0 < len(page.items) <= page_size
+            ):
+                raise MediaMTXSchemaError("Invalid path counts or empty page.")
             for item in parsed_items:
+                if item.name in seen:
+                    raise MediaMTXSchemaError("Duplicate path in listing.")
                 seen[item.name] = item
 
             page_number += 1
-            if page_number >= page.page_count:
+            if page_number == page.page_count:
                 break
 
+        if len(seen) != page.item_count:
+            raise MediaMTXSchemaError("Incomplete path listing.")
         yield from seen.values()
 
 

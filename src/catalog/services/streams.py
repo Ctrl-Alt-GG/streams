@@ -9,7 +9,7 @@ from django.db.models import QuerySet
 
 from catalog.models import BlockedPath, Stream
 from catalog.services.cache import reconcile_lock
-from catalog.services.observations import Observation, observation_state
+from catalog.services.observations import Observation, confirmed_observation
 
 # Why nothing was deleted: no recent, successful check confirms which paths are gone, or a check
 # is under way, which might find a path back.
@@ -21,21 +21,24 @@ class DeletionGroups:
     """
     Streams sorted for deletion: those whose paths the media server no longer has (`absent`), and
     those that are kept, as the media server still has them (`published`) or as they are hidden,
-    which the check leaves out (`hidden`).
+    which the check leaves out (`hidden`), or were excluded from the last check (`excluded`).
     """
 
     absent: tuple[Stream, ...]
     published: tuple[Stream, ...]
     hidden: tuple[Stream, ...]
+    excluded: tuple[Stream, ...]
 
 
 def sort_for_deletion(
     streams: Iterable[Stream], observation: Observation, hidden_paths: set[str]
 ) -> DeletionGroups:
-    groups: dict[str, list[Stream]] = {"absent": [], "published": [], "hidden": []}
+    groups: dict[str, list[Stream]] = {"absent": [], "published": [], "hidden": [], "excluded": []}
     for stream in streams:
         if stream.path_name in hidden_paths:
             groups["hidden"].append(stream)
+        elif observation.excluded_paths is None or stream.path_name in observation.excluded_paths:
+            groups["excluded"].append(stream)
         elif observation.path(stream.path_name) is not None:
             groups["published"].append(stream)
         else:
@@ -60,9 +63,6 @@ def delete_absent_streams(
     with reconcile_lock() as acquired:
         if not acquired:
             return "busy"
-        observation = observation_state().fresh_observation
-        if observation is None:
-            return "unconfirmed"
         with transaction.atomic():
             streams = list(Stream.objects.select_for_update().filter(pk__in=list(stream_ids)))
             hidden_paths = set(
@@ -70,6 +70,9 @@ def delete_absent_streams(
                     path_name__in=[stream.path_name for stream in streams]
                 ).values_list("path_name", flat=True)
             )
+            observation = confirmed_observation()
+            if observation is None:
+                return "unconfirmed"
             groups = sort_for_deletion(streams, observation, hidden_paths)
             if groups.absent:
                 deleted = Stream.objects.filter(pk__in=[stream.pk for stream in groups.absent])

@@ -1,20 +1,20 @@
 import base64
 import functools
 import json
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
+from math import ceil
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urljoin
 
-import av
 from django.conf import settings
 from django.contrib.staticfiles import finders
 from django.contrib.staticfiles.storage import staticfiles_storage
 from django.core.cache import cache
-from PIL import Image, ImageOps
 
 from catalog.services.cache import cache_lock, read_public_cache
 from catalog.services.media import effective_media_kind
@@ -53,6 +53,10 @@ def _lock_key(stream_id: object) -> str:
 
 def _timestamp_key(stream_id: object) -> str:
     return f"{_cache_key(stream_id)}:generated-at"
+
+
+def _attempt_key(stream_id: object) -> str:
+    return f"{_cache_key(stream_id)}:dispatched-at"
 
 
 def get_thumbnail(stream_id: object) -> CachedThumbnail | None:
@@ -110,13 +114,17 @@ def write_thumbnail(
     )
 
 
-def delete_thumbnail(stream_id: object) -> None:
-    cache.delete_many([_cache_key(stream_id), _timestamp_key(stream_id)])
+def delete_thumbnails(stream_ids: Iterable[object]) -> None:
+    keys = [
+        key
+        for stream_id in stream_ids
+        for key in (_cache_key(stream_id), _timestamp_key(stream_id), _attempt_key(stream_id))
+    ]
+    if keys:
+        cache.delete_many(keys)
 
 
-def thumbnail_generated_at(stream_id: object) -> datetime | None:
-    """When the stream's thumbnail was captured, without loading the picture."""
-    timestamp = cache.get(_timestamp_key(stream_id))
+def _timestamp(timestamp: object) -> datetime | None:
     if not isinstance(timestamp, str):
         return None
     try:
@@ -126,12 +134,39 @@ def thumbnail_generated_at(stream_id: object) -> datetime | None:
     return generated_at if generated_at.tzinfo is not None else generated_at.replace(tzinfo=UTC)
 
 
+def _due(generated_at: datetime | None, now: datetime) -> bool:
+    return (
+        generated_at is None
+        or (now - generated_at).total_seconds() >= settings.STREAM_THUMBNAIL_REFRESH_SECONDS
+    )
+
+
 def thumbnail_needs_refresh(stream_id: object) -> bool:
-    generated_at = thumbnail_generated_at(stream_id)
-    if generated_at is None:
-        return True
-    age = (datetime.now(UTC) - generated_at).total_seconds()
-    return age >= settings.STREAM_THUMBNAIL_REFRESH_SECONDS
+    return _due(_timestamp(cache.get(_timestamp_key(stream_id))), datetime.now(UTC))
+
+
+def due_thumbnails(stream_ids: Iterable[str], now: datetime) -> Iterator[tuple[datetime, str]]:
+    """Frame age determines eligibility. Rank due videos by their last activity."""
+    keys = [(pk, _timestamp_key(pk), _attempt_key(pk)) for pk in stream_ids]
+    if not keys:
+        return
+    values = cache.get_many([key for _, frame, attempt in keys for key in (frame, attempt)])
+    oldest = datetime.min.replace(tzinfo=UTC)
+    for pk, frame, attempt in keys:
+        generated = _timestamp(values.get(frame))
+        if _due(generated, now):
+            dispatched = _timestamp(values.get(attempt))
+            yield max(generated or oldest, dispatched or oldest), pk
+
+
+def record_dispatch(stream_id: str, now: datetime, population: int) -> None:
+    # Remember failures across a full rotation, with a second rotation for scheduler jitter.
+    scans = ceil(population / settings.STREAM_THUMBNAIL_CAPTURES_PER_SCAN)
+    cache.set(
+        _attempt_key(stream_id),
+        now.isoformat(),
+        timeout=2 * scans * settings.STREAM_THUMBNAIL_SCAN_SECONDS,
+    )
 
 
 def desired_thumbnail_kind(
@@ -154,6 +189,9 @@ def thumbnail_lock(stream_id: object):
 
 
 def capture_thumbnail(hls_url: str) -> bytes:
+    import av
+    from PIL import Image, ImageOps
+
     timeout = settings.STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS
     options = {"rw_timeout": str(round(timeout * 1_000_000))}
     with av.open(hls_url, options=options, timeout=(timeout, timeout)) as container:
@@ -170,7 +208,9 @@ def capture_thumbnail(hls_url: str) -> bytes:
                 THUMBNAIL_SIZE,
                 method=Image.Resampling.LANCZOS,
             )
-            return _encode_webp(image)
+            output = BytesIO()
+            image.save(output, format="WEBP", quality=82, method=4)
+            return output.getvalue()
     raise ValueError("The stream ended before a video frame was decoded.")
 
 
@@ -179,25 +219,24 @@ def capture_thumbnail(hls_url: str) -> bytes:
 # API (`public`) gives full addresses on PUBLIC_BASE_URL, for the other systems that show them.
 
 
-def fallback_thumbnail_url(seed: str, *, variant: int | None = None, public: bool = True) -> str:
+def fallback_thumbnail_url(seed: str, *, public: bool = True) -> str:
     manifest = _thumbnail_assets()
-    return _thumbnail_variant_url(seed, manifest.fallbacks, variant, public=public)
+    return _thumbnail_variant_url(seed, manifest.fallbacks, public=public)
 
 
-def audio_thumbnail_url(seed: str, *, variant: int | None = None, public: bool = True) -> str:
+def audio_thumbnail_url(seed: str, *, public: bool = True) -> str:
     manifest = _thumbnail_assets()
-    return _thumbnail_variant_url(seed, manifest.audio_fallbacks, variant, public=public)
+    return _thumbnail_variant_url(seed, manifest.audio_fallbacks, public=public)
 
 
 def _thumbnail_variant_url(
     seed: str,
     assets: tuple[str, ...],
-    variant: int | None,
     *,
     public: bool,
 ) -> str:
     digest = sha256(seed.encode()).digest()
-    asset_index = digest[0] % len(assets) if variant is None else variant % len(assets)
+    asset_index = digest[0] % len(assets)
     return _static_asset_url(assets[asset_index], public=public)
 
 
@@ -208,8 +247,11 @@ def offline_thumbnail_url(*, public: bool = True) -> str:
 
 @functools.lru_cache(maxsize=1)
 def _thumbnail_assets() -> ThumbnailAssetManifest:
+    asset_path = finders.find(THUMBNAIL_ASSET_MANIFEST)
+    if not isinstance(asset_path, str):
+        raise FileNotFoundError(f"Static thumbnail asset not found: {THUMBNAIL_ASSET_MANIFEST}")
     try:
-        manifest = json.loads(_read_static_asset(THUMBNAIL_ASSET_MANIFEST))
+        manifest = json.loads(Path(asset_path).read_bytes())
     except json.JSONDecodeError as error:
         raise ValueError("Thumbnail asset manifest is not valid JSON.") from error
     return _parse_thumbnail_asset_manifest(manifest)
@@ -249,20 +291,3 @@ def _static_asset_url(asset_name: str, *, public: bool) -> str:
     if asset_url.startswith("/") and not asset_url.startswith("//"):
         asset_url = asset_url.lstrip("/")
     return urljoin(f"{settings.PUBLIC_BASE_URL.rstrip('/')}/", asset_url)
-
-
-@functools.cache
-def _read_static_asset(asset_name: str) -> bytes:
-    asset_path = finders.find(asset_name)
-    if not isinstance(asset_path, str):
-        raise FileNotFoundError(f"Static thumbnail asset not found: {asset_name}")
-    content = Path(asset_path).read_bytes()
-    if not content:
-        raise ValueError(f"Static thumbnail asset is empty: {asset_name}")
-    return content
-
-
-def _encode_webp(image: Image.Image) -> bytes:
-    output = BytesIO()
-    image.save(output, format="WEBP", quality=82, method=4)
-    return output.getvalue()

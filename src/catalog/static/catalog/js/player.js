@@ -6,7 +6,7 @@
     return;
   }
 
-  let player = null;
+  let dispose = null;
   let retryTimer = null;
   let playbackRequested = false;
   let retryDelay = 2000;
@@ -34,14 +34,13 @@
     xhr.open("GET", requestUrl.href, true);
   };
 
-  const videoOnlySource = () => {
-    const level = player?.levels[player.currentLevel >= 0 ? player.currentLevel : 0];
+  const videoOnlySource = (player) => {
+    const level = player.levels?.[player.currentLevel >= 0 ? player.currentLevel : 0];
     const url = Array.isArray(level?.url) ? level.url[level.urlId ?? 0] : level?.url;
     return typeof url === "string" ? url : null;
   };
 
   const handleMediaReady = () => {
-    retryDelay = 2000;
     hideMessage();
     startButton?.classList.add("hidden");
     media.classList.remove("hidden");
@@ -55,20 +54,54 @@
   // is back. Whether the stream went offline is for catalog.js to say: it reloads the page once a
   // fresh check of the media server confirms that, while a stale or unknown status changes nothing.
   const scheduleRetry = () => {
-    if (suspended) return;
+    if (suspended || retryTimer !== null) return;
     showMessage(media.dataset.retryMessage);
-    window.clearTimeout(retryTimer);
     retryTimer = window.setTimeout(() => loadStream(), retryDelay);
     retryDelay = Math.min(retryDelay * 2, 30000);
   };
 
   const loadStream = (source = media.dataset.source) => {
     if (suspended) return;
+    window.clearTimeout(retryTimer);
     retryTimer = null;
-    media.removeEventListener("loadedmetadata", handleMediaReady);
-    media.removeEventListener("error", scheduleRetry);
-    player?.destroy();
-    player = null;
+    dispose?.();
+
+    // A manifest or metadata can arrive on every failed attempt. Reset backoff only
+    // after this load has played past its starting position (or the latest seek).
+    let player = null;
+    let active = true;
+    let position = null;
+    const ready = () => {
+      if (active) handleMediaReady();
+    };
+    const rememberPosition = () => {
+      position = media.currentTime;
+    };
+    const progress = () => {
+      if (!active || position === null || media.paused || media.seeking) return;
+      if (media.currentTime > position) {
+        retryDelay = 2000;
+        media.removeEventListener("timeupdate", progress);
+      }
+    };
+    const failed = () => {
+      if (!active) return;
+      dispose();
+      scheduleRetry();
+    };
+    dispose = () => {
+      active = false;
+      media.removeEventListener("loadedmetadata", ready);
+      media.removeEventListener("error", failed);
+      media.removeEventListener("playing", rememberPosition);
+      media.removeEventListener("seeked", rememberPosition);
+      media.removeEventListener("timeupdate", progress);
+      player?.destroy();
+      dispose = null;
+    };
+    media.addEventListener("playing", rememberPosition);
+    media.addEventListener("seeked", rememberPosition);
+    media.addEventListener("timeupdate", progress);
 
     if (window.Hls?.isSupported()) {
       const playbackToken = window.crypto.randomUUID();
@@ -77,35 +110,34 @@
         xhrSetup: originScopedRequest(playbackToken),
       });
       player.on(window.Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) {
+        if (!active || !data.fatal) {
           return;
         }
         const fallbackSource =
           data.type === window.Hls.ErrorTypes.MEDIA_ERROR && !videoOnlyFallbackAttempted
-            ? videoOnlySource()
+            ? videoOnlySource(player)
             : null;
-        player.destroy();
-        player = null;
         if (fallbackSource) {
           videoOnlyFallbackAttempted = true;
           loadStream(fallbackSource);
           return;
         }
-        scheduleRetry();
+        failed();
       });
-      player.on(window.Hls.Events.MANIFEST_PARSED, handleMediaReady);
+      player.on(window.Hls.Events.MANIFEST_PARSED, ready);
       player.loadSource(source);
       player.attachMedia(media);
       return;
     }
 
     if (media.canPlayType("application/vnd.apple.mpegurl")) {
-      media.addEventListener("loadedmetadata", handleMediaReady, { once: true });
-      media.addEventListener("error", scheduleRetry, { once: true });
+      media.addEventListener("loadedmetadata", ready, { once: true });
+      media.addEventListener("error", failed, { once: true });
       media.src = source;
       return;
     }
 
+    dispose();
     showMessage(window.Hls ? media.dataset.unsupportedMessage : media.dataset.libraryMessage);
   };
 
@@ -114,10 +146,8 @@
     () => {
       suspended = true;
       window.clearTimeout(retryTimer);
-      media.removeEventListener("loadedmetadata", handleMediaReady);
-      media.removeEventListener("error", scheduleRetry);
-      player?.destroy();
-      player = null;
+      retryTimer = null;
+      dispose?.();
     },
   );
   window.addEventListener("pageshow", (event) => {

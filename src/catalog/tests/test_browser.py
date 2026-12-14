@@ -24,7 +24,7 @@ from django.urls import reverse
 
 from catalog.models import Stream
 from catalog.services.observations import OBSERVATION_KEY
-from catalog.tests.support import observe
+from catalog.tests.support import MediaServerMixin, observe
 from config.settings.base import content_security_policy
 
 BROWSER_TESTS = os.environ.get("STREAMS_BROWSER_TESTS") == "1"
@@ -108,7 +108,7 @@ class MediaHandler(SimpleHTTPRequestHandler):
 
 @tag("browser")
 @skipUnless(BROWSER_TESTS, "needs STREAMS_BROWSER_TESTS=1 and Playwright's Chromium")
-class PlayerBrowserTests(StaticLiveServerTestCase):
+class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
     @classmethod
     def setUpClass(cls):
         from playwright.sync_api import sync_playwright
@@ -206,3 +206,30 @@ class PlayerBrowserTests(StaticLiveServerTestCase):
         self.page.wait_for_url(self.live_server_url + reverse("catalog:home"))
         self.page.go_back()
         self.wait_until_playing()
+
+    def test_hidden_stream_keeps_its_address_until_a_new_check_confirms_absence(self):
+        self.video.display_name = "Main stage"
+        self.video.description = "Finals"
+        self.video.save_overlay(["display_name", "description"])
+        self.organizer()
+        self.page.goto(self.live_server_url + reverse("admin:catalog_stream_changelist"))
+        self.page.locator("#id_username").fill("owner")
+        self.page.locator("#id_password").fill("password")
+        self.page.locator('input[type="submit"]').click()
+
+        def submit(action):
+            self.page.locator(f'input[name="_selected_action"][value="{self.video.id}"]').check()
+            self.page.locator('select[name="action"]').select_option(action)
+            self.page.locator('button[name="index"]').first.click()
+
+        submit("hide_streams")
+        self.reconcile([self.video.path_name])
+        submit("unhide_streams")
+        submit("delete_absent_streams")
+        self.video.refresh_from_db()
+        self.assertEqual(
+            (self.video.display_name, self.video.description), ("Main stage", "Finals")
+        )
+        self.reconcile([])
+        submit("delete_absent_streams")
+        self.assertFalse(Stream.objects.filter(pk=self.video.id).exists())

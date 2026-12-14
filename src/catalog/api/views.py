@@ -17,21 +17,6 @@ from catalog.models import Stream
 from catalog.services.catalog import CatalogService
 
 
-def _catalog_detail(stream_id):
-    try:
-        return CatalogService().get(stream_id)
-    except Stream.DoesNotExist as error:
-        raise Http404 from error
-
-
-def _serialize_detail(source, stream) -> dict:
-    return StreamDetailEnvelopeSerializer({"source": source, "result": stream}).data
-
-
-def _detail(stream_id) -> dict:
-    return _serialize_detail(*_catalog_detail(stream_id))
-
-
 class StreamListView(APIView):
     permission_classes = (AllowAny,)
 
@@ -59,7 +44,11 @@ class StreamDetailView(mixins.UpdateModelMixin, GenericAPIView):
 
     @extend_schema(operation_id="stream_retrieve", responses=StreamDetailEnvelopeSerializer)
     def get(self, request, stream_id):
-        return Response(_detail(stream_id))
+        try:
+            source, stream = CatalogService().get(stream_id)
+        except Stream.DoesNotExist as error:
+            raise Http404 from error
+        return Response(StreamDetailEnvelopeSerializer({"source": source, "result": stream}).data)
 
     @extend_schema(
         operation_id="stream_update_overlay",

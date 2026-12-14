@@ -12,7 +12,7 @@ from catalog.admin import StreamAdmin
 from catalog.models import BlockedPath, Stream
 from catalog.services.cache import reconcile_lock
 from catalog.services.catalog import CatalogService
-from catalog.services.observations import record_failure, utc_now
+from catalog.services.observations import HEALTH_KEY, OBSERVATION_KEY, record_failure, utc_now
 from catalog.services.streams import delete_absent_streams
 from catalog.tests.support import MediaServerMixin
 
@@ -151,3 +151,70 @@ class StreamAdminTests(MediaServerMixin, TestCase):
         self.assertFalse(BlockedPath.objects.filter(path_name=stream.path_name).exists())
         self.assertContains(response, "Selected streams are no longer hidden.")
         self.assertEqual(CatalogService().get(stream.id)[1].path_name, stream.path_name)
+
+    def test_unhiding_a_live_stream_cannot_destroy_its_address_or_editorial_fields(self):
+        stream = Stream.objects.create(
+            path_name="live/secret", display_name="Main stage", description="Final at 18:00"
+        )
+        self.client.force_login(self.organizer())
+        self.run_action("hide_streams", [stream])
+        self.reconcile([stream.path_name])
+        for url in (reverse("catalog:home"), reverse("catalog-api:stream-list")):
+            self.assertNotContains(self.client.get(url), stream.path_name)
+        self.run_action("unhide_streams", [stream])
+        response = self.run_action("delete_absent_streams", [stream])
+        self.assertContains(response, "left out of the last check")
+        self.reconcile([stream.path_name])
+        stream.refresh_from_db()
+        self.assertEqual(
+            (stream.display_name, stream.description), ("Main stage", "Final at 18:00")
+        )
+        self.assertFalse(LogEntry.objects.filter(action_flag=DELETION).exists())
+        self.reconcile([])
+        self.run_action("delete_absent_streams", [stream])
+        self.assertFalse(Stream.objects.exists())
+
+    def test_a_direct_change_to_a_hidden_path_does_not_confirm_absence(self):
+        stream = Stream.objects.create(path_name="live/main")
+        self.client.force_login(self.organizer())
+        self.client.post(reverse("admin:catalog_blockedpath_add"), {"path_name": stream.path_name})
+        blocked = BlockedPath.objects.get(path_name=stream.path_name)
+        self.reconcile([stream.path_name])
+        self.client.post(
+            reverse("admin:catalog_blockedpath_change", args=[blocked.pk]), {"path_name": "other"}
+        )
+        self.assertFalse(BlockedPath.objects.filter(path_name=stream.path_name).exists())
+        self.run_action("delete_absent_streams", [stream])
+        self.assertTrue(Stream.objects.filter(pk=stream.pk).exists())
+
+    def test_an_incomplete_publication_cannot_authorize_deletion(self):
+        stream = Stream.objects.create(path_name="live/missing")
+        self.reconcile([])
+        snapshot = cache.get(OBSERVATION_KEY)
+        health = cache.get(HEALTH_KEY)
+        record_failure("timeout", utc_now())
+        cache.delete(HEALTH_KEY)
+        self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
+        other_time = utc_now().isoformat()
+        for bad_health in (
+            {},
+            "bad",
+            {**health, "last_attempt_at": other_time},
+            {**health, "last_success_at": other_time},
+            {**health, "last_error_at": other_time},
+            {**health, "consecutive_failures": 1},
+        ):
+            with self.subTest(health=bad_health):
+                cache.set(HEALTH_KEY, bad_health)
+                self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
+        cache.set(HEALTH_KEY, health)
+        for bad_snapshot in (
+            None,
+            {},
+            {k: v for k, v in snapshot.items() if k != "excluded_paths"},
+            {**snapshot, "excluded_paths": "bad"},
+        ):
+            with self.subTest(snapshot=bad_snapshot):
+                cache.set(OBSERVATION_KEY, bad_snapshot)
+                self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
+        self.assertTrue(Stream.objects.filter(pk=stream.pk).exists())
