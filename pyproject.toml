@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.14,<3.15"
 license = "GPL-3.0-only"
 dependencies = [
-    "av>=19.0.2",
+    "av>=19.1.0",
     "django>=6.1.4,<6.2",
     "django-axes>=9.1.0,<9.2",
     "django-environ>=0.14,<0.15",
