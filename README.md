@@ -67,7 +67,8 @@ uv run python manage.py collectstatic --noinput
 uv run python manage.py runserver
 ```
 
-To poll MediaMTX and capture thumbnails locally outside Compose, run in separate terminals:
+Outside Compose, run the poller and capture worker in separate terminals as the same OS user
+as the web server. Only the owner can read the capture target list and thumbnail files.
 
 ```sh
 uv run python manage.py run_poller

@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from stat import S_IMODE
 from unittest.mock import patch
 
 from django.conf import settings
@@ -68,10 +69,37 @@ class ThumbnailStorageAndCaptureTests(SimpleTestCase):
         self.assertTrue((thumbnail_dir() / "fresh.webp").exists())
 
     def test_invalid_stream_ids_cannot_traverse_directories(self):
-        with self.assertRaises(ValueError):
-            write_thumbnail("../escape", b"frame")
-        self.assertIsNone(get_thumbnail("../escape"))
-        self.assertIsNone(get_thumbnail_etag("../escape"))
+        for stream_id in ("../escape", "/absolute", "sub/file", r"..\escape", "a" * 65):
+            with self.subTest(stream_id=stream_id):
+                with self.assertRaises(ValueError):
+                    write_thumbnail(stream_id, b"frame")
+                self.assertIsNone(get_thumbnail(stream_id))
+                self.assertIsNone(get_thumbnail_etag(stream_id))
+
+    def test_published_thumbnails_and_capture_targets_are_owner_only(self):
+        write_thumbnail("stream-1", b"frame")
+        write_capture_targets([CaptureTarget("stream-1", "live/demo")])
+        for path in (thumbnail_dir() / "stream-1.webp", capture_targets_file()):
+            with self.subTest(path=path):
+                self.assertEqual(S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_thumbnail_link_cannot_expose_or_overwrite_capture_targets(self):
+        targets = (CaptureTarget("stream-1", "live/demo"),)
+        write_capture_targets(targets)
+        write_thumbnail("stream-1", b"frame")
+        self.assertIsNotNone(get_thumbnail_etag("stream-1"))
+
+        # A link can appear after the web view checks the ETag.
+        path = thumbnail_dir() / "stream-1.webp"
+        path.unlink()
+        path.symlink_to(capture_targets_file())
+        self.assertIsNone(get_thumbnail("stream-1"))
+        self.assertIsNone(get_thumbnail_etag("stream-1"))
+        self.assertTrue(thumbnail_needs_refresh("stream-1"))
+
+        written = write_thumbnail("stream-1", b"new frame")
+        self.assertEqual(get_thumbnail("stream-1"), written)
+        self.assertEqual(read_capture_targets(), targets)
 
     def test_av_capture_options_enforce_tls_whitelist_and_decoder_limits(self):
         options = build_av_capture_options()

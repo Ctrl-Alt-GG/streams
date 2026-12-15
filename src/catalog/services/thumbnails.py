@@ -4,7 +4,7 @@ Filesystem-backed WebP thumbnail storage and hardened PyAV HLS frame capture.
 The isolated `capture` worker writes raw `.webp` files into `STREAM_THUMBNAIL_DIR` (a bounded
 tmpfs volume in Compose, mounted read-only into `web`) and reads the live video list from
 `STREAM_CAPTURE_TARGETS_FILE` (mounted read-only from `poller`). Web serves raw bytes directly
-and computes ETags via `os.stat()` so `304 Not Modified` responses never read the image file.
+and computes ETags from file metadata so `304 Not Modified` responses never read the image file.
 """
 
 import functools
@@ -21,6 +21,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from stat import S_ISREG
 from typing import Literal
 from urllib.parse import urljoin, urlsplit
 
@@ -77,27 +78,31 @@ def _thumbnail_path(stream_id: object) -> Path | None:
     stem = str(stream_id)
     if not _SAFE_ID_RE.fullmatch(stem):
         return None
-    root = thumbnail_dir()
-    candidate = root / f"{stem}.webp"
-    if candidate.parent != root:
+    # Resolve the trusted directory only. Replace and unlink must act on the leaf itself.
+    root = os.path.realpath(thumbnail_dir())
+    candidate = os.path.normpath(os.path.join(root, f"{stem}.webp"))
+    if not candidate.startswith(os.path.join(root, "")):
         return None
-    return candidate
+    return Path(candidate)
 
 
-def _stat_fresh_thumbnail(stream_id: object) -> tuple[Path, os.stat_result] | None:
+def _is_fresh_thumbnail(stat: os.stat_result) -> bool:
+    return (
+        S_ISREG(stat.st_mode)
+        and 0 < stat.st_size <= MAX_THUMBNAIL_BYTES
+        and time.time() - stat.st_mtime <= settings.STREAM_THUMBNAIL_CACHE_SECONDS
+    )
+
+
+def _stat_fresh_thumbnail(stream_id: object) -> os.stat_result | None:
     path = _thumbnail_path(stream_id)
     if path is None:
         return None
     try:
-        stat = path.stat()
+        stat = path.lstat()
     except OSError:
         return None
-    if stat.st_size <= 0 or stat.st_size > MAX_THUMBNAIL_BYTES:
-        return None
-    age = time.time() - stat.st_mtime
-    if age > settings.STREAM_THUMBNAIL_CACHE_SECONDS:
-        return None
-    return path, stat
+    return stat if _is_fresh_thumbnail(stat) else None
 
 
 def _etag_from_stat(stat: os.stat_result) -> str:
@@ -105,30 +110,35 @@ def _etag_from_stat(stat: os.stat_result) -> str:
 
 
 def get_thumbnail_etag(stream_id: object) -> str | None:
-    """Return a strong ETag for a fresh thumbnail using `stat()` only, without reading bytes."""
-    found = _stat_fresh_thumbnail(stream_id)
-    if found is None:
-        return None
-    return _etag_from_stat(found[1])
+    """Return a strong ETag for a fresh thumbnail without reading bytes."""
+    stat = _stat_fresh_thumbnail(stream_id)
+    return _etag_from_stat(stat) if stat is not None else None
 
 
 def get_thumbnail_mtime(stream_id: object) -> datetime | None:
-    found = _stat_fresh_thumbnail(stream_id)
-    if found is None:
-        return None
-    return datetime.fromtimestamp(found[1].st_mtime, tz=UTC)
+    stat = _stat_fresh_thumbnail(stream_id)
+    return datetime.fromtimestamp(stat.st_mtime, tz=UTC) if stat is not None else None
+
+
+def _open_thumbnail(path: str, flags: int) -> int:
+    # The capture worker can replace a frame between the ETag check and open.
+    # Reject symlinks at open time and avoid blocking on a FIFO before fstat.
+    return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
 
 
 def get_thumbnail(stream_id: object) -> CachedThumbnail | None:
-    found = _stat_fresh_thumbnail(stream_id)
-    if found is None:
+    path = _thumbnail_path(stream_id)
+    if path is None:
         return None
-    path, stat = found
     try:
-        content = path.read_bytes()
+        with open(path, "rb", opener=_open_thumbnail) as handle:
+            stat = os.fstat(handle.fileno())
+            if not _is_fresh_thumbnail(stat):
+                return None
+            content = handle.read(stat.st_size + 1)
     except OSError:
         return None
-    if not content or len(content) > MAX_THUMBNAIL_BYTES:
+    if len(content) != stat.st_size:
         return None
     return CachedThumbnail(
         content=content,
@@ -155,15 +165,15 @@ def write_thumbnail(
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(content)
-        if generated_at is not None:
-            ts = generated_at.timestamp()
-            os.utime(tmp_path, (ts, ts))
-        os.chmod(tmp_path, 0o644)
+            handle.flush()
+            if generated_at is not None:
+                ts = generated_at.timestamp()
+                os.utime(fd, (ts, ts))
+            stat = os.fstat(fd)
         os.replace(tmp_path, path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
-    stat = path.stat()
     return CachedThumbnail(
         content=content,
         content_type=THUMBNAIL_CONTENT_TYPE,
@@ -198,12 +208,15 @@ def prune_thumbnails(active_ids: set[str] | None = None) -> int:
     max_age = settings.STREAM_THUMBNAIL_CACHE_SECONDS
     removed = 0
     for entry in root.iterdir():
-        if entry.suffix != ".webp" or not entry.is_file():
+        if entry.suffix != ".webp":
             continue
         try:
-            expired = (now_ts - entry.stat().st_mtime) > max_age
+            stat = entry.lstat()
         except OSError:
             continue
+        if not S_ISREG(stat.st_mode):
+            continue
+        expired = (now_ts - stat.st_mtime) > max_age
         if expired or (active_ids is not None and entry.stem not in active_ids):
             try:
                 entry.unlink(missing_ok=True)
@@ -227,7 +240,6 @@ def write_capture_targets(targets: Iterable[CaptureTarget]) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(encoded)
-        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, target_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
