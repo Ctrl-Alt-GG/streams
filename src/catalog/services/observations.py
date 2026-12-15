@@ -1,35 +1,29 @@
 """
-What the catalog knows of the media server: the paths of its last complete check, with their
-tracks, and how that check and the ones after it went. The status worker writes both after each
-check; the web processes and the capture worker read them from the cache.
+Pydantic models for MediaMTX track metadata and poller freshness state.
+
+Live channel states and the poller's latest health live in PostgreSQL (`Stream` and
+`PollerStatus`), eliminating multi-key Redis consensus.
 """
 
-import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from django.conf import settings
-from django.core.cache import cache
 from pydantic import (
     AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
     OnErrorOmit,
+    TypeAdapter,
     ValidationError,
     WrapValidator,
     model_validator,
 )
 
-from catalog.services.cache import read_public_cache
-
-logger = logging.getLogger(__name__)
-
-OBSERVATION_SCHEMA_VERSION = 2
-OBSERVATION_KEY = f"catalog:mediamtx:snapshot:v{OBSERVATION_SCHEMA_VERSION}"
-HEALTH_KEY = "catalog:mediamtx:poll-health:v2"
+from catalog.models import PollerStatus
 
 SourceStatus = Literal["fresh", "stale", "unavailable"]
 FailureReason = Literal["auth", "schema", "server", "timeout", "transport", "unknown"]
@@ -40,8 +34,8 @@ def utc_now() -> datetime:
 
 
 def _unknown_if_invalid(value: Any, handler) -> Any:
-    # A property in a form the catalog can't use counts as unknown. One odd value of one channel
-    # mustn't drop its track, or the whole check with every other channel.
+    # A property in an unusable form counts as unknown so one malformed track value
+    # never drops the track or fails the whole poll.
     try:
         return handler(value)
     except ValidationError:
@@ -61,8 +55,8 @@ ChannelCount = Annotated[
 
 class MediaTrack(BaseModel):
     """
-    A track of a path. It reads both what MediaMTX reports in `tracks2`, whose properties are in
-    `codecProps`, and the catalog's own record of it.
+    A single media track reported by MediaMTX (`tracks2`, with properties in `codecProps`)
+    or stored in `Stream.tracks`.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -90,8 +84,19 @@ class MediaTrack(BaseModel):
         }
 
 
-# A track that isn't an object at all is left out; the path keeps its other tracks.
+# A track that is not an object is omitted while keeping the remaining tracks.
 MediaTracks = list[OnErrorOmit[MediaTrack]]
+_TRACKS_ADAPTER = TypeAdapter(MediaTracks)
+
+
+def parse_tracks(raw_tracks: object) -> tuple[MediaTrack, ...]:
+    if not isinstance(raw_tracks, list | tuple):
+        return ()
+    return tuple(_TRACKS_ADAPTER.validate_python(raw_tracks))
+
+
+def serialize_tracks(tracks: tuple[MediaTrack, ...] | list[MediaTrack]) -> list[dict[str, Any]]:
+    return [track.model_dump(mode="json") for track in tracks]
 
 
 class PathObservation(BaseModel):
@@ -103,14 +108,12 @@ class PathObservation(BaseModel):
 
 
 class Observation(BaseModel):
-    """One complete check of the media server: every path of the catalog, as it was then."""
+    """One complete MediaMTX poll snapshot ready to be persisted to PostgreSQL."""
 
     model_config = ConfigDict(frozen=True)
 
     observed_at: AwareDatetime
     paths: dict[str, PathObservation]
-    # Private coverage evidence. Older workers published no exclusions, even for hidden paths.
-    excluded_paths: frozenset[str] | None = None
 
     def path(self, name: str) -> PathObservation | None:
         return self.paths.get(name)
@@ -120,110 +123,47 @@ class Observation(BaseModel):
         return path is not None and path.available
 
 
-class CheckHealth(BaseModel):
-    """How the checks of the media server went: the last success, and the failures since."""
-
-    last_attempt_at: AwareDatetime | None = None
-    last_success_at: AwareDatetime | None = None
-    last_error_at: AwareDatetime | None = None
-    consecutive_failures: int = Field(default=0, ge=0)
-    reason: FailureReason | None = None
-
-
 @dataclass(frozen=True, slots=True)
-class ObservationState:
+class SourceState:
     """
-    The last complete check, and whether it still tells how things are. It is `stale` once it is
-    old, or a later check failed; `unavailable` without one, as while the cache is down.
+    Whether the latest stored poll is fresh, stale, or unavailable (never polled or past
+    the retention window).
     """
 
     status: SourceStatus
-    observation: Observation | None
+    observed_at: datetime | None
     age_seconds: float | None
     failure_count: int
 
 
-def read_observation() -> Observation | None:
-    payload = read_public_cache(OBSERVATION_KEY)
-    if not isinstance(payload, dict):
-        return None
-    try:
-        return Observation.model_validate(payload)
-    except ValidationError:
-        logger.warning("catalog_observation_unreadable key=%s", OBSERVATION_KEY)
-        return None
-
-
-def confirmed_observation() -> Observation | None:
-    """Only a matching pair from a completed check can confirm that a path is gone."""
-    observation = read_observation()
-    if observation is None or observation.excluded_paths is None:
-        return None
-    at = observation.observed_at
-    if not 0 <= (utc_now() - at).total_seconds() < settings.MEDIAMTX_FRESHNESS_SECONDS:
-        return None
-    # read_health() tolerates missing or corrupt health for display. Deletion needs all
-    # the fields written by record_success, including a cleared error and failure count.
-    expected = CheckHealth(last_attempt_at=at, last_success_at=at)
-    if read_public_cache(HEALTH_KEY) != expected.model_dump(mode="json"):
-        return None
-    return observation
-
-
-def publish_observation(observation: Observation) -> None:
-    cache.set(
-        OBSERVATION_KEY,
-        observation.model_dump(mode="json"),
-        timeout=settings.MEDIAMTX_SNAPSHOT_RETENTION_SECONDS,
-    )
-
-
-def read_health() -> CheckHealth:
-    payload = read_public_cache(HEALTH_KEY)
-    try:
-        return CheckHealth.model_validate(payload) if isinstance(payload, dict) else CheckHealth()
-    except ValidationError:
-        return CheckHealth()
-
-
-def _write_health(health: CheckHealth) -> None:
-    cache.set(
-        HEALTH_KEY,
-        health.model_dump(mode="json"),
-        timeout=settings.MEDIAMTX_SNAPSHOT_RETENTION_SECONDS,
-    )
-
-
-def record_attempt(at: datetime) -> None:
-    _write_health(read_health().model_copy(update={"last_attempt_at": at}))
-
-
-def record_success(at: datetime) -> None:
-    _write_health(CheckHealth(last_attempt_at=at, last_success_at=at))
-
-
-def record_failure(reason: FailureReason, at: datetime) -> None:
-    health = read_health()
-    _write_health(
-        health.model_copy(
-            update={
-                "last_attempt_at": at,
-                "last_error_at": at,
-                "consecutive_failures": health.consecutive_failures + 1,
-                "reason": reason,
-            }
+def poller_source_state(
+    status_row: PollerStatus | None = None, *, now: datetime | None = None
+) -> SourceState:
+    row = status_row if status_row is not None else PollerStatus.load()
+    if row is None or row.observed_at is None:
+        return SourceState(
+            status="unavailable",
+            observed_at=None,
+            age_seconds=None,
+            failure_count=row.consecutive_failures if row is not None else 0,
         )
+    age = max(0.0, ((now or utc_now()) - row.observed_at).total_seconds())
+    if age >= settings.MEDIAMTX_SNAPSHOT_RETENTION_SECONDS:
+        return SourceState(
+            status="unavailable",
+            observed_at=None,
+            age_seconds=None,
+            failure_count=row.consecutive_failures,
+        )
+    failed_since = row.last_error_at is not None and (
+        row.last_success_at is None or row.last_error_at > row.last_success_at
     )
-
-
-def observation_state(now: datetime | None = None) -> ObservationState:
-    observation = read_observation()
-    health = read_health()
-    if observation is None:
-        return ObservationState("unavailable", None, None, health.consecutive_failures)
-    age = max(0.0, ((now or utc_now()) - observation.observed_at).total_seconds())
-    failed_since = health.last_error_at is not None and (
-        health.last_success_at is None or health.last_error_at > health.last_success_at
+    status: SourceStatus = (
+        "stale" if age >= settings.MEDIAMTX_FRESHNESS_SECONDS or failed_since else "fresh"
     )
-    status = "stale" if age >= settings.MEDIAMTX_FRESHNESS_SECONDS or failed_since else "fresh"
-    return ObservationState(status, observation, round(age, 3), health.consecutive_failures)
+    return SourceState(
+        status=status,
+        observed_at=row.observed_at,
+        age_seconds=round(age, 3),
+        failure_count=row.consecutive_failures,
+    )

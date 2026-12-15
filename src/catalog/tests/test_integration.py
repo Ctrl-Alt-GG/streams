@@ -1,39 +1,32 @@
 """
-Against PostgreSQL and Redis, with `config.settings.integration`; skipped otherwise. These are the
-writes, locks and migrations that SQLite and the in-memory cache can't show.
+PostgreSQL integration tests (`manage.py test catalog --tag integration
+--settings=config.settings.integration`): concurrent writes, advisory locks between sessions,
+and migrations of existing rows.
 """
 
 import threading
-import time
 from datetime import UTC, datetime
 from unittest import skipUnless
 from unittest.mock import patch
 
 from django.conf import settings
-from django.core.cache import cache
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
-from django.test import SimpleTestCase, TransactionTestCase, override_settings, tag
+from django.test import TransactionTestCase, tag
 
-from catalog.api.serializers import StreamOverlaySerializer
-from catalog.models import BlockedPath, Stream
-from catalog.services.cache import POLL_LOCK_KEY, reconcile_lock
+from catalog.api.endpoints import StreamOverlayIn, apply_stream_overlay
+from catalog.models import Stream
+from catalog.services.locks import reconcile_lock
 from catalog.services.observations import MediaTrack, Observation, PathObservation
-from catalog.services.reconciliation import reconcile_media_server, record_observation
-from catalog.services.streams import delete_absent_streams
-from catalog.tests.support import FakeMediaServer, live_video
+from catalog.services.reconciliation import record_observation
 
-DEPLOYED_SERVICES = settings.DATABASES["default"]["ENGINE"].endswith(
-    "postgresql"
-) and settings.CACHES["default"]["BACKEND"].startswith("django_redis")
-needs_deployed_services = skipUnless(
-    DEPLOYED_SERVICES, "needs PostgreSQL and Redis (config.settings.integration)"
-)
+DEPLOYED_POSTGRES = settings.DATABASES["default"]["ENGINE"].endswith("postgresql")
+needs_postgres = skipUnless(DEPLOYED_POSTGRES, "needs PostgreSQL (config.settings.integration)")
 WAIT = 10
 
 
 def in_thread(work) -> threading.Thread:
-    """Runs `work` in a thread of its own, with a database connection of its own."""
+    """Run `work` in its own thread with its own database connection."""
 
     def run():
         try:
@@ -51,15 +44,13 @@ def edit(stream_id, loaded: threading.Event, go_on: threading.Event, **fields):
         copy = Stream.objects.get(pk=stream_id)
         loaded.set()
         go_on.wait(WAIT)
-        serializer = StreamOverlaySerializer(copy, data=fields, partial=True)
-        serializer.is_valid(raise_exception=True)
-        serializer.save()
+        apply_stream_overlay(copy, StreamOverlayIn.model_validate(fields))
 
     return work
 
 
 @tag("integration")
-@needs_deployed_services
+@needs_postgres
 class ConcurrentWriteTests(TransactionTestCase):
     def test_an_edit_and_a_check_at_the_same_time_keep_each_others_fields(self):
         stream = Stream.objects.create(path_name="live/main")
@@ -79,6 +70,7 @@ class ConcurrentWriteTests(TransactionTestCase):
         stream.refresh_from_db()
         self.assertEqual(stream.description, "Finals at 18:00")
         self.assertEqual(stream.media_kind, Stream.MediaKind.AUDIO)
+        self.assertTrue(stream.is_live)
         self.assertEqual(stream.last_seen_at, observed_at)
 
     def test_creation_between_read_and_insert_keeps_the_other_writers_overlay(self):
@@ -133,49 +125,10 @@ class ConcurrentWriteTests(TransactionTestCase):
             (stream.display_name, stream.description), ("Main stage", "Finals at 18:00")
         )
 
-    def test_deleting_only_covered_absences_keeps_the_lock_through_audit(self):
-        stream = Stream.objects.create(
-            path_name="live/main", display_name="Main stage", description="Finals"
-        )
-        absent = Stream.objects.create(path_name="live/gone")
-        blocked = BlockedPath.objects.create(path_name=stream.path_name)
-        server = FakeMediaServer([live_video(stream.path_name)])
-        self.assertEqual(reconcile_media_server(client_factory=lambda: server), "refreshed")
-        blocked.delete()
-        outcomes = []
-
-        def audit(rows):
-            self.assertEqual(list(rows), [absent])
-            thread = in_thread(
-                lambda: outcomes.append(reconcile_media_server(client_factory=lambda: server))
-            )
-            thread.join(WAIT)
-            self.assertFalse(thread.is_alive())
-
-        result = delete_absent_streams([stream.pk, absent.pk], before_delete=audit)
-        self.assertEqual(result.excluded, (stream,))
-        self.assertEqual(outcomes, ["locked"])
-        self.assertEqual(reconcile_media_server(client_factory=lambda: server), "refreshed")
-        stream.refresh_from_db()
-        self.assertEqual((stream.display_name, stream.description), ("Main stage", "Finals"))
-        self.assertFalse(Stream.objects.filter(pk=absent.pk).exists())
-        self.assertEqual(reconcile_media_server(client_factory=FakeMediaServer), "refreshed")
-        self.assertEqual(delete_absent_streams([stream.pk]).absent, (stream,))
-
-    def test_deleting_waits_for_no_check_of_the_media_server(self):
-        stream = Stream.objects.create(path_name="live/main")
-        with reconcile_lock() as acquired:
-            self.assertTrue(acquired)
-            self.assertEqual(delete_absent_streams([stream.pk]), "busy")
-        self.assertTrue(Stream.objects.filter(pk=stream.pk).exists())
-
 
 @tag("integration")
-@needs_deployed_services
-class RedisLockTests(SimpleTestCase):
-    def setUp(self):
-        cache.delete(POLL_LOCK_KEY)
-
+@needs_postgres
+class PostgresAdvisoryLockTests(TransactionTestCase):
     def acquired_elsewhere(self) -> bool:
         result = []
 
@@ -183,27 +136,19 @@ class RedisLockTests(SimpleTestCase):
             with reconcile_lock() as acquired:
                 result.append(acquired)
 
-        thread = threading.Thread(target=work)
-        thread.start()
+        thread = in_thread(work)
         thread.join(WAIT)
         return result[0]
 
-    def test_one_process_at_a_time_holds_the_lock(self):
+    def test_one_session_at_a_time_holds_the_advisory_lock(self):
         with reconcile_lock() as acquired:
             self.assertTrue(acquired)
             self.assertFalse(self.acquired_elsewhere())
         self.assertTrue(self.acquired_elsewhere())
 
-    @override_settings(MEDIAMTX_RECONCILE_LOCK_SECONDS=1)
-    def test_a_lock_expires_and_releasing_it_late_is_no_error(self):
-        with reconcile_lock() as acquired:
-            self.assertTrue(acquired)
-            time.sleep(1.2)
-            self.assertTrue(self.acquired_elsewhere())
-
 
 @tag("integration")
-@needs_deployed_services
+@needs_postgres
 class MigrationTests(TransactionTestCase):
     before_media_kinds = (("catalog", "0004_alter_stream_id"),)
 
@@ -224,6 +169,8 @@ class MigrationTests(TransactionTestCase):
         stream = Stream.objects.get(path_name="live/old")
         self.assertEqual(stream.display_name, "Old")
         self.assertEqual(stream.media_kind, Stream.MediaKind.UNKNOWN)
-        # So that none leaves the catalog before it had the full time to come back.
+        self.assertFalse(stream.is_live)
+        self.assertFalse(stream.is_featured)
+        self.assertEqual(stream.tracks, [])
         self.assertGreaterEqual(stream.last_seen_at, migrated_at)
         self.assertIsNone(Stream.objects.create(path_name="live/new").last_seen_at)

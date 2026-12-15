@@ -40,7 +40,15 @@ class BlockedPathAdmin(admin.ModelAdmin):
 @admin.register(Stream)
 class StreamAdmin(admin.ModelAdmin):
     actions = ("hide_streams", "unhide_streams", "delete_absent_streams")
-    list_display = ("effective_name", "path_name", "status", "last_seen_at", "updated_at")
+    list_display = (
+        "effective_name",
+        "path_name",
+        "status",
+        "is_featured",
+        "last_seen_at",
+        "updated_at",
+    )
+    list_filter = ("is_featured",)
     search_fields = ("path_name", "display_name", "description")
     readonly_fields = ("id", "path_name", "last_seen_at", "created_at", "updated_at")
     fields = (
@@ -48,6 +56,7 @@ class StreamAdmin(admin.ModelAdmin):
         "path_name",
         "display_name",
         "description",
+        "is_featured",
         "last_seen_at",
         "created_at",
         "updated_at",
@@ -55,8 +64,11 @@ class StreamAdmin(admin.ModelAdmin):
 
     @admin.action(description=_("Hide selected streams from the catalog"), permissions=["hide"])
     def hide_streams(self, request, queryset):
-        for stream in queryset:
-            BlockedPath.objects.get_or_create(path_name=stream.path_name)
+        paths = queryset.values_list("path_name", flat=True)
+        BlockedPath.objects.bulk_create(
+            [BlockedPath(path_name=path_name) for path_name in paths],
+            ignore_conflicts=True,
+        )
         self.message_user(request, _("Selected streams are hidden. Playback remains accessible."))
 
     @admin.action(description=_("Unhide selected streams"), permissions=["unhide"])
@@ -80,13 +92,6 @@ class StreamAdmin(admin.ModelAdmin):
             )
             self.message_user(request, message, messages.ERROR)
             return
-        if groups == "busy":
-            message = _(
-                "Nothing was deleted, as the media server is being checked right now. "
-                "Try again in a moment."
-            )
-            self.message_user(request, message, messages.ERROR)
-            return
         if absent := groups.absent:
             message = ngettext(
                 "Deleted %(count)d stream.", "Deleted %(count)d streams.", len(absent)
@@ -95,18 +100,6 @@ class StreamAdmin(admin.ModelAdmin):
         if groups.published:
             message = _("Kept, as the media server still has them: %(names)s")
             self.message_user(request, message % _names(groups.published), messages.WARNING)
-        if groups.hidden:
-            message = _(
-                "Kept, as hidden streams aren't checked on the media server: %(names)s. "
-                "Unhide them, then delete them after the next check."
-            )
-            self.message_user(request, message % _names(groups.hidden), messages.WARNING)
-        if groups.excluded:
-            message = _(
-                "Kept because they were left out of the last check: %(names)s. "
-                "Wait for another successful check before deleting them."
-            )
-            self.message_user(request, message % _names(groups.excluded), messages.WARNING)
 
     def has_add_permission(self, request) -> bool:
         return False
@@ -122,19 +115,16 @@ class StreamAdmin(admin.ModelAdmin):
         )
 
     def has_delete_permission(self, request, obj=None) -> bool:
-        # Streams are deleted with the list's action only. It deletes those whose paths the media
-        # server no longer has, and nothing while the media server is being checked. A stream's
-        # own page has no delete button.
+        # Streams are deleted with the list action only so each deletion is verified against
+        # MediaMTX before removing its record.
         return obj is None and super().has_delete_permission(request)
 
     def save_model(self, request, obj, form, change) -> None:
-        # Only the editorial fields: the check of the media server writes the others meanwhile.
+        # Only the editorial fields: the poller updates live state concurrently.
         obj.save_overlay(form.changed_data)
 
     def get_actions(self, request, action_location=admin.ActionLocation.CHANGE_LIST):
         actions = super().get_actions(request, action_location)
-        # Replaced by delete_absent_streams: Django's own action refuses the whole selection when
-        # one stream can't be deleted, without saying which or why.
         actions.pop("delete_selected", None)
         return actions
 

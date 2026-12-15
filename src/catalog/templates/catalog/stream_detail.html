@@ -1,73 +1,105 @@
 {% extends "catalog/base.html" %}
 {% load catalog_markdown i18n static %}
 
-{% block title %}{{ stream.effective_name }} | Streams{% endblock %}
+{% block title %}{{ stream.effective_name }} | {% translate "Streams" %}{% endblock %}
 
 {% block content %}
-  <div data-stream-id="{{ stream.id }}" hidden></div>
-  <nav aria-label="{% translate 'Breadcrumb' %}" class="mb-5 text-sm text-zinc-500 dark:text-zinc-400">
-    <a href="{% url 'catalog:home' %}" class="font-semibold hover:text-brand-600 dark:hover:text-brand-400">Streams</a>
-    <span class="mx-2" aria-hidden="true">/</span>
-    <span aria-current="page" data-stream-name>{{ stream.effective_name }}</span>
-  </nav>
+  <div id="stream-page-title" data-page-title="{{ stream.effective_name }} | {% translate 'Streams' %}" data-stream-name="{{ stream.effective_name }}" hidden></div>
+  <div
+    data-stream-id="{{ stream.id }}"
+    hx-get="{% url 'catalog:stream-meta-fragment' stream.id %}?status={{ stream.status }}&audio={% if stream.audio_only %}1{% else %}0{% endif %}"
+    hx-trigger="every 10s, catalog:refresh"
+    hx-ext="morph"
+    hx-swap="none"
+    data-poll-visible
+    hidden
+  ></div>
 
-  <div class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-    <div class="min-w-0">
-      <p class="mb-1.5 text-xs font-bold uppercase tracking-[0.14em] text-brand-600 dark:text-brand-400">{% if stream.audio_only %}{% translate "Station" %}{% else %}{% translate "Channel" %}{% endif %}</p>
-      <h1 class="break-words text-3xl font-black leading-tight text-zinc-950 sm:text-4xl dark:text-white" data-stream-name>{{ stream.effective_name }}</h1>
-    </div>
-    {% include "catalog/partials.html#status_badge" with stream=stream only %}
-  </div>
-
+  {% include "catalog/partials.html#stream_header" %}
   {% include "catalog/partials.html#source_warning" with source=source only %}
 
-  <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_18rem] lg:gap-10">
+  <div class="grid gap-8 lg:grid-cols-[minmax(0,1fr)_19rem] lg:gap-10">
     <div class="min-w-0">
       {% if stream.audio_only %}
-        <section aria-label="{% translate 'Radio player' %}" class="relative overflow-hidden rounded-md bg-zinc-950 shadow-2xl ring-1 ring-black/20 dark:ring-white/10">
-          <img src="{{ stream.thumbnail_url }}" alt="" class="absolute inset-0 size-full scale-110 object-cover opacity-25 blur-2xl" width="1280" height="720">
-          <div class="absolute inset-0 bg-[linear-gradient(105deg,rgba(9,9,11,0.96)_20%,rgba(9,9,11,0.78)_100%)]" aria-hidden="true"></div>
-          <div class="relative grid gap-6 p-5 sm:grid-cols-[minmax(11rem,15rem)_minmax(0,1fr)] sm:items-center sm:gap-8 sm:p-8">
-            <div class="relative aspect-square overflow-hidden rounded-md bg-zinc-900 shadow-xl ring-1 ring-white/10">
+        <section aria-label="{% translate 'Radio player' %}" class="relative overflow-hidden rounded-xl bg-zinc-950 shadow-2xl ring-1 ring-black/20 dark:ring-white/10">
+          <img src="{{ stream.thumbnail_url }}" alt="" class="absolute inset-0 size-full scale-110 object-cover opacity-20 blur-2xl" width="1280" height="720">
+          <div class="absolute inset-0 bg-[linear-gradient(105deg,rgba(9,9,11,0.96)_20%,rgba(9,9,11,0.82)_100%)]" aria-hidden="true"></div>
+          <div class="relative grid gap-6 p-5 sm:grid-cols-[minmax(10rem,13rem)_minmax(0,1fr)] sm:items-center sm:gap-8 sm:p-8">
+            <div class="relative aspect-square overflow-hidden rounded-lg bg-zinc-900 shadow-xl ring-1 ring-white/10">
               <img src="{{ stream.thumbnail_url }}" alt="" class="size-full object-cover" width="640" height="640">
               <div class="absolute inset-0 bg-gradient-to-t from-black/35 via-transparent to-white/5" aria-hidden="true"></div>
               <div class="absolute left-3 top-3">{% include "catalog/partials.html#status_badge" with stream=stream only %}</div>
             </div>
             <div class="min-w-0">
-              <p class="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.14em] {% if stream.status == 'live' %}text-brand-300{% else %}text-zinc-400{% endif %}">
-                <span class="size-2 rounded-full {% if stream.status == 'live' %}bg-brand-500 shadow-[0_0_0_4px_rgba(239,68,68,0.16)]{% else %}bg-zinc-500{% endif %}" aria-hidden="true"></span>{% if stream.status == "live" %}{% translate "On air" %}{% else %}{% translate "Off air" %}{% endif %}
+              <p class="flex items-center gap-2 text-xs font-bold uppercase tracking-[0.12em] {% if stream.status == 'live' %}text-brand-300{% else %}text-zinc-400{% endif %}">
+                <span data-audio-live-indicator data-playing="false" class="size-2.5 rounded-full motion-reduce:animate-none {% if stream.status == 'live' %}bg-brand-500{% else %}bg-zinc-500{% endif %}" aria-hidden="true"></span>
+                {% if stream.status == "live" %}{% translate "On air" %}{% else %}{% translate "Off air" %}{% endif %}
               </p>
-              <h2 class="mt-3 break-words text-2xl font-black text-white sm:text-3xl" data-stream-name>{{ stream.effective_name }}</h2>
-              <p class="mt-2 text-sm text-zinc-300">{% if stream.status == "live" %}{% translate "Live audio stream" %}{% elif stream.status == "offline" %}{% translate "This station is offline" %}{% else %}{% translate "Status cannot be confirmed" %}{% endif %}</p>
-              <div class="mt-6 flex h-14 items-center gap-1.5 overflow-hidden rounded-md bg-black/25 px-4 {% if stream.status != 'live' %}opacity-35{% endif %}" aria-hidden="true">
-                <span class="h-3 w-1.5 rounded-full bg-white/35"></span>
-                <span class="h-7 w-1.5 rounded-full bg-white/55"></span>
-                <span class="h-10 w-1.5 rounded-full bg-brand-300"></span>
-                <span class="h-5 w-1.5 rounded-full bg-white/45"></span>
-                <span class="h-9 w-1.5 rounded-full bg-brand-400"></span>
-                <span class="h-4 w-1.5 rounded-full bg-white/40"></span>
-                <span class="h-11 w-1.5 rounded-full bg-brand-300"></span>
-                <span class="h-6 w-1.5 rounded-full bg-white/50"></span>
-                <span class="h-8 w-1.5 rounded-full bg-brand-400"></span>
-                <span class="h-4 w-1.5 rounded-full bg-white/40"></span>
-                <span class="h-7 w-1.5 rounded-full bg-white/55"></span>
-                <span class="h-3 w-1.5 rounded-full bg-white/35"></span>
-              </div>
+              <h2 class="mt-2 break-words text-2xl font-black text-white sm:text-3xl" data-stream-name>{{ stream.effective_name }}</h2>
+              <p class="mt-1.5 text-sm text-zinc-300">
+                {% if stream.status == "live" %}{% translate "Live audio stream" %}{% elif stream.status == "offline" %}{% translate "This station is offline" %}{% else %}{% translate "Status cannot be confirmed" %}{% endif %}
+              </p>
+
               {% if stream.status == "live" %}
-                <button type="button" data-audio-start class="mt-6 inline-flex items-center gap-2 rounded-md bg-white px-4 py-2.5 text-sm font-bold text-zinc-950 transition-colors hover:bg-brand-100 disabled:cursor-wait disabled:opacity-70 motion-reduce:transition-none">
-                  <img src="{% static 'catalog/thumbnails/play.svg' %}" alt="" class="size-5" width="20" height="20">{% translate "Listen live" %}
-                </button>
+                <div class="mt-6 flex flex-wrap items-center gap-3 rounded-lg border border-white/10 bg-black/40 p-3">
+                  <button
+                    type="button"
+                    data-audio-start
+                    data-play-label="{% translate 'Listen live' %}"
+                    data-pause-label="{% translate 'Pause' %}"
+                    aria-pressed="false"
+                    class="inline-flex cursor-pointer items-center gap-2 rounded-md bg-white px-4 py-2.5 text-sm font-bold text-zinc-950 transition-colors hover:bg-brand-100 disabled:cursor-wait disabled:opacity-70 motion-reduce:transition-none"
+                  >
+                    <svg data-audio-icon="play" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="size-4" aria-hidden="true">
+                      <path d="M8 5.14v14l11-7-11-7Z"/>
+                    </svg>
+                    <svg data-audio-icon="pause" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" class="hidden size-4" aria-hidden="true">
+                      <rect x="6" y="4" width="4" height="16" rx="1"/>
+                      <rect x="14" y="4" width="4" height="16" rx="1"/>
+                    </svg>
+                    <span data-audio-label>{% translate "Listen live" %}</span>
+                  </button>
+                  <div class="flex flex-1 items-center gap-2 pl-1">
+                    <button
+                      type="button"
+                      data-audio-mute
+                      aria-pressed="false"
+                      aria-label="{% translate 'Mute audio' %}"
+                      class="inline-flex size-9 cursor-pointer items-center justify-center rounded-md text-zinc-200 transition-colors hover:bg-white/10 hover:text-white"
+                    >
+                      <svg data-volume-icon="on" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-4" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                        <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                      </svg>
+                      <svg data-volume-icon="off" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="hidden size-4" aria-hidden="true">
+                        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                        <line x1="22" y1="9" x2="16" y2="15"/>
+                        <line x1="16" y1="9" x2="22" y2="15"/>
+                      </svg>
+                    </button>
+                    <input
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value="1"
+                      data-audio-volume
+                      aria-label="{% translate 'Volume' %}"
+                      class="h-1.5 w-full max-w-44 cursor-pointer accent-brand-500"
+                    >
+                  </div>
+                </div>
                 <audio
-                  class="mt-4 hidden w-full"
+                  class="sr-only"
                   data-hls-player
                   data-source="{{ stream.hls_url }}"
                   data-library-message="{% translate 'The player could not load. Reload this page to try again.' %}"
                   data-retry-message="{% translate 'Playback could not start. Retrying...' %}"
                   data-unsupported-message="{% translate 'This browser cannot play this stream.' %}"
-                  controls
                   preload="metadata"
                 ></audio>
-                <p data-player-message role="status" class="mt-4 hidden rounded-md bg-black/45 p-4 text-sm font-semibold text-white"></p>
+                <p data-player-message role="status" class="mt-4 hidden rounded-md bg-black/55 p-3.5 text-sm font-semibold text-white"></p>
               {% else %}
                 <p class="mt-6 rounded-md bg-black/35 p-4 text-sm leading-6 text-zinc-300">{% translate "Listening will resume when the station returns." %}</p>
               {% endif %}
@@ -75,64 +107,67 @@
           </div>
         </section>
       {% else %}
-        <section aria-label="{% translate 'Player' %}" class="relative aspect-video w-full overflow-hidden rounded-md bg-black shadow-2xl ring-1 ring-black/20 dark:ring-white/10">
-        {% if stream.status == "live" %}
-          <video
-            class="size-full object-contain bg-black"
-            data-hls-player
-            data-source="{{ stream.hls_url }}"
-            data-library-message="{% translate 'The player could not load. Reload this page to try again.' %}"
-            data-retry-message="{% translate 'Playback could not start. Retrying...' %}"
-            data-unsupported-message="{% translate 'This browser cannot play this stream.' %}"
-            aria-label="{% translate 'Player' %}: {{ stream.effective_name }}"
-            data-stream-name-label="{% translate 'Player' %}"
-            poster="{{ stream.thumbnail_url }}"
-            controls autoplay muted playsinline
-          ></video>
-          <p data-player-message role="status" class="pointer-events-none absolute inset-0 hidden place-items-center bg-black/70 p-6 text-center text-sm font-semibold text-white"></p>
-        {% else %}
-          <div class="relative grid size-full place-items-center overflow-hidden p-8 text-center">
-            <img src="{{ stream.thumbnail_url }}" alt="" class="absolute inset-0 size-full scale-105 object-cover opacity-35 blur-sm" width="1280" height="720">
-            <div class="absolute inset-0 bg-black/65" aria-hidden="true"></div>
-            <div class="relative max-w-md">
-              <p class="text-lg font-bold text-white">{% if stream.status == "offline" %}{% translate "This stream is offline" %}{% else %}{% translate "Status cannot be confirmed" %}{% endif %}</p>
-              <p class="mt-2 text-sm leading-6 text-zinc-300">{% translate "Playback becomes available when a fresh live source is detected." %}</p>
+        <section aria-label="{% translate 'Player' %}" class="relative aspect-video w-full overflow-hidden rounded-xl bg-black shadow-2xl ring-1 ring-black/20 dark:ring-white/10">
+          {% if stream.status == "live" %}
+            <video
+              class="size-full bg-black object-contain"
+              data-hls-player
+              data-source="{{ stream.hls_url }}"
+              data-library-message="{% translate 'The player could not load. Reload this page to try again.' %}"
+              data-retry-message="{% translate 'Playback could not start. Retrying...' %}"
+              data-unsupported-message="{% translate 'This browser cannot play this stream.' %}"
+              aria-label="{% translate 'Player' %}: {{ stream.effective_name }}"
+              data-stream-name-label="{% translate 'Player' %}"
+              poster="{{ stream.thumbnail_url }}"
+              controls autoplay muted playsinline
+            ></video>
+            <button
+              type="button"
+              data-unmute-button
+              class="absolute left-3 top-3 z-10 inline-flex cursor-pointer items-center gap-2 rounded-md border border-white/20 bg-zinc-950/90 px-3.5 py-2 text-xs font-bold text-white shadow-lg backdrop-blur-sm transition-colors hover:bg-brand-600 motion-reduce:transition-none"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="size-4" aria-hidden="true">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                <line x1="22" y1="9" x2="16" y2="15"/>
+                <line x1="16" y1="9" x2="22" y2="15"/>
+              </svg>
+              <span>{% translate "Muted - Click for sound" %}</span>
+            </button>
+            <button
+              type="button"
+              data-live-edge-button
+              class="absolute right-3 top-3 z-10 hidden cursor-pointer items-center gap-1.5 rounded-md bg-brand-600 px-3 py-1.5 text-xs font-bold uppercase tracking-[0.08em] text-white shadow-lg transition-colors hover:bg-brand-500 motion-reduce:transition-none"
+            >
+              <span class="size-1.5 rounded-full bg-white" aria-hidden="true"></span>
+              <span>{% translate "Jump to live" %}</span>
+            </button>
+            <p data-player-message role="status" class="pointer-events-none absolute inset-0 hidden place-items-center bg-black/75 p-6 text-center text-sm font-semibold text-white"></p>
+          {% else %}
+            <div class="relative grid size-full place-items-center overflow-hidden p-8 text-center">
+              <img src="{{ stream.thumbnail_url }}" alt="" class="absolute inset-0 size-full scale-105 object-cover opacity-35 blur-sm" width="1280" height="720">
+              <div class="absolute inset-0 bg-black/65" aria-hidden="true"></div>
+              <div class="relative max-w-md">
+                <p class="text-lg font-bold text-white">{% if stream.status == "offline" %}{% translate "This stream is offline" %}{% else %}{% translate "Status cannot be confirmed" %}{% endif %}</p>
+                <p class="mt-2 text-sm leading-6 text-zinc-300">{% translate "Playback becomes available when a fresh live source is detected." %}</p>
+              </div>
             </div>
-          </div>
-        {% endif %}
+          {% endif %}
         </section>
-        {% if stream.status == "live" %}<p class="mt-3 text-sm">{% translate "Playback starts muted. Use the player volume control to turn sound on." %}</p>{% endif %}
       {% endif %}
 
-      {% if stream.description %}
-        <section id="stream-description" class="mt-8 border-t border-zinc-300 pt-7 dark:border-zinc-800" aria-labelledby="stream-description-title">
-          <h2 id="stream-description-title" class="text-xl font-black text-zinc-950 dark:text-white">{% translate "About this stream" %}</h2>
-          <div class="stream-description mt-4">{{ stream.description|render_markdown }}</div>
-        </section>
-      {% endif %}
+      {% include "catalog/partials.html#stream_description_region" %}
     </div>
 
-    <aside class="border-t border-zinc-300 pt-6 lg:border-l lg:border-t-0 lg:pl-7 lg:pt-1 dark:border-zinc-800" aria-labelledby="stream-metadata">
-      <p class="mb-1 text-xs font-bold uppercase tracking-[0.14em] text-zinc-500 dark:text-zinc-400">{% translate "Stream details" %}</p>
-      <h2 id="stream-metadata" class="text-xl font-black text-zinc-950 dark:text-white">{% translate "Signal" %}</h2>
-      <div class="mt-5 text-zinc-600 dark:text-zinc-300">
-        {% if stream.tracks %}
-          {% include "catalog/partials.html#track_summary" with stream=stream only %}
-        {% else %}
-          <p class="text-sm text-zinc-500 dark:text-zinc-400">{% translate "No signal details are available." %}</p>
-        {% endif %}
-      </div>
-      <div class="mt-7 border-t border-zinc-300 pt-5 text-sm dark:border-zinc-800">
-        <p class="text-xs font-bold uppercase tracking-[0.12em] text-zinc-500 dark:text-zinc-400">{% translate "Availability" %}</p>
-        <div class="mt-3">{% include "catalog/partials.html#status_badge" with stream=stream only %}</div>
-      </div>
-    </aside>
+    {% include "catalog/partials.html#stream_sidebar" %}
   </div>
 {% endblock %}
 
 {% block scripts %}
+  <script src="{% static 'catalog/vendor/js/htmx.min.js' %}" defer></script>
+  <script src="{% static 'catalog/vendor/js/idiomorph-ext.min.js' %}" defer></script>
+  <script src="{% static 'catalog/js/catalog.js' %}" defer></script>
   {% if stream.status == "live" %}
-    <script src="{% static 'catalog/js/hls.min.js' %}" defer></script>
+    <script src="{% static 'catalog/vendor/js/hls.min.js' %}" defer></script>
     <script src="{% static 'catalog/js/player.js' %}" defer></script>
   {% endif %}
 {% endblock %}

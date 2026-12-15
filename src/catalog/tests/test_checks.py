@@ -35,21 +35,13 @@ class SettingsCheckTests(SimpleTestCase):
                 with self.subTest(name=name, value=value):
                     self.assert_refused("streams.E002", name, **{name: value})
 
-    def test_negative_retention_would_hide_every_channel_that_isnt_live(self):
+    def test_negative_retention_is_refused_while_zero_is_allowed(self):
         self.assert_refused(
             "streams.E003", "STREAM_HIDE_OFFLINE_AFTER_DAYS", STREAM_HIDE_OFFLINE_AFTER_DAYS=-1
         )
         self.assertEqual(self.errors(STREAM_HIDE_OFFLINE_AFTER_DAYS=0), [])
 
-    def test_locks_outlast_the_tasks_and_checks_end_before_celery_stops_them(self):
-        self.assert_refused(
-            "streams.E004", "STREAM_THUMBNAIL_LOCK_SECONDS", STREAM_THUMBNAIL_LOCK_SECONDS=8
-        )
-        self.assert_refused(
-            "streams.E004",
-            "MEDIAMTX_RECONCILE_BUDGET_SECONDS",
-            MEDIAMTX_RECONCILE_BUDGET_SECONDS=7,
-        )
+    def test_freshness_and_thumbnail_cache_ordering_is_validated(self):
         self.assert_refused(
             "streams.E004",
             "MEDIAMTX_FRESHNESS_SECONDS",
@@ -57,6 +49,22 @@ class SettingsCheckTests(SimpleTestCase):
         )
         self.assert_refused(
             "streams.E004",
+            "MEDIAMTX_SNAPSHOT_RETENTION_SECONDS",
+            MEDIAMTX_SNAPSHOT_RETENTION_SECONDS=10,
+        )
+        self.assert_refused(
+            "streams.E004",
             "STREAM_THUMBNAIL_CACHE_SECONDS",
             STREAM_THUMBNAIL_CACHE_SECONDS=30,
+        )
+
+    def test_trusted_proxies_accepts_ips_and_cidrs_and_rejects_garbage(self):
+        self.assertEqual(
+            self.errors(TRUSTED_PROXIES=["172.31.241.1", "10.0.0.0/8", "fd00::/8"]),
+            [],
+        )
+        self.assert_refused(
+            "streams.E005",
+            "TRUSTED_PROXIES",
+            TRUSTED_PROXIES=["not-an-ip"],
         )

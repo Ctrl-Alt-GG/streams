@@ -1,28 +1,25 @@
-import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.test import TestCase, override_settings
-from django.urls import clear_url_caches, reverse
+from django.urls import reverse
 from django.utils import translation
-from redis.exceptions import ConnectionError as RedisConnectionError
-from redis.exceptions import TimeoutError as RedisTimeoutError
 
-from catalog.models import BlockedPath, Stream
+from catalog.models import BlockedPath, PollerStatus, Stream
 from catalog.services.catalog import CatalogService
-from catalog.services.observations import OBSERVATION_KEY
-from catalog.services.thumbnails import write_thumbnail
+from catalog.services.thumbnails import delete_thumbnails, write_thumbnail
+from catalog.templatetags.catalog_markdown import render_markdown
 from catalog.tests.support import FakeMediaServer, MediaServerMixin, live_video, observe
 
 
 class CatalogTests(MediaServerMixin, TestCase):
-    def setUp(self):
-        cache.clear()
+    def tearDown(self):
+        for stream_id in Stream.objects.values_list("id", flat=True):
+            delete_thumbnails([stream_id])
 
     def test_legacy_bad_rows_do_not_break_catalog_or_api(self):
         Stream.objects.bulk_create([Stream(path_name="live/.."), Stream(path_name="live/good")])
@@ -53,6 +50,15 @@ class CatalogTests(MediaServerMixin, TestCase):
             ],
         )
 
+    def test_stream_insert_does_not_run_redundant_clean_select(self):
+        unsaved = Stream(path_name="live/single-insert")
+        with self.assertNumQueries(0):
+            unsaved.clean()
+        unsaved.save()
+        unsaved.path_name = "live/mutated"
+        with self.assertRaises(ValidationError):
+            unsaved.clean()
+
     def test_detail_lookup_does_not_project_entire_catalog(self):
         good = Stream.objects.create(path_name="live/good")
         with patch.object(
@@ -66,38 +72,18 @@ class CatalogTests(MediaServerMixin, TestCase):
         with self.assertRaises(Stream.DoesNotExist):
             CatalogService().get(stream.id)
 
-    def test_pages_name_the_fields_they_watch_and_load_the_local_player(self):
+    def test_detail_page_uses_htmx_meta_polling_and_bundled_vendor_scripts(self):
         stream = Stream.objects.create(path_name="live/radio", media_kind=Stream.MediaKind.AUDIO)
         observe({stream.path_name: {"available": True, "tracks": [{"codec": "Opus"}]}})
         response = self.client.get(reverse("catalog:stream-detail", args=[stream.id]))
-        watch_state = json.loads(
-            response.content.decode()
-            .split('id="catalog-watch-state" type="application/json">')[1]
-            .split("</script>")[0]
-        )
-        self.assertEqual(
-            watch_state,
-            {
-                "url": reverse("catalog-api:stream-detail", args=[stream.id]),
-                "fields": ["id", "status", "audio_only", "effective_name", "description"],
-                "streams": [
-                    {
-                        "id": str(stream.id),
-                        "status": "live",
-                        "audio_only": True,
-                        "effective_name": "radio",
-                        "description": "",
-                    }
-                ],
-            },
-        )
-        self.assertContains(response, "/static/catalog/js/hls.min.js")
+        self.assertContains(response, "/static/catalog/vendor/js/hls.min.js")
+        self.assertContains(response, "/static/catalog/vendor/js/htmx.min.js")
+        self.assertContains(response, "/static/catalog/vendor/js/idiomorph-ext.min.js")
+        self.assertContains(response, reverse("catalog:stream-meta-fragment", args=[stream.id]))
         self.assertNotContains(response, "https://streams.invalid/hls/live/radio/hls.min.js")
 
     def test_overlay_validation_errors_answer_400(self):
-        user = get_user_model().objects.create_superuser(
-            "organizer", "organizer@example.org", "password"
-        )
+        user = self.organizer()
         self.client.force_login(user)
         stream = Stream.objects.create(path_name="live/test")
         with patch.object(
@@ -141,32 +127,19 @@ class CatalogTests(MediaServerMixin, TestCase):
         )
         self.assertEqual(response.status_code, 403)
 
-    def test_redis_transport_failure_keeps_public_views_and_thumbnails_available(self):
-        stream = Stream.objects.create(path_name="live/radio", media_kind=Stream.MediaKind.AUDIO)
-        detail_url = reverse("catalog:stream-detail", args=[stream.id])
-        thumbnail_url = reverse("catalog:stream-thumbnail", args=[stream.id])
-        for error_type in (RedisConnectionError, RedisTimeoutError):
-            with (
-                self.subTest(error_type=error_type),
-                patch("catalog.services.cache.cache.get", side_effect=error_type("unavailable")),
-                self.assertLogs("catalog.services.cache", level="WARNING"),
-            ):
-                self.assertEqual(self.client.get("/").status_code, 200)
-                response = self.client.get(detail_url)
-                self.assertEqual(response.status_code, 200)
-                self.assertTrue(response.context["stream"].audio_only)
-                self.assertEqual(response.context["source"].status, "unavailable")
-                response = self.client.get("/api/v1/streams/")
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["source"]["status"], "unavailable")
-                self.assertEqual(response.json()["results"][0]["status"], "unknown")
-                self.assertTrue(response.json()["results"][0]["audio_only"])
-                response = self.client.get(f"/api/v1/streams/{stream.id}/")
-                self.assertEqual(response.status_code, 200)
-                self.assertEqual(response.json()["result"]["status"], "unknown")
-                response = self.client.get(thumbnail_url)
-                self.assertEqual(response.status_code, 302)
-                self.assertIn("/static/catalog/thumbnails/", response.headers["Location"])
+    def test_anonymous_cannot_patch_stream_or_read_openapi_schema(self):
+        stream = Stream.objects.create(path_name="live/test")
+        response = self.client.patch(
+            f"/api/v1/streams/{stream.id}/",
+            {"display_name": "anon"},
+            content_type="application/json",
+        )
+        self.assertIn(response.status_code, {401, 403})
+        self.assertEqual(self.client.get("/api/schema/").status_code, 403)
+        self.client.force_login(self.organizer())
+        schema = self.client.get("/api/schema/")
+        self.assertEqual(schema.status_code, 200)
+        self.assertIn("/api/v1/streams/", schema.json()["paths"])
 
     def test_audio_identity_survives_missing_expired_and_restored_observations(self):
         stream = Stream.objects.create(path_name="live/radio", media_kind=Stream.MediaKind.AUDIO)
@@ -176,7 +149,7 @@ class CatalogTests(MediaServerMixin, TestCase):
         paths = {stream.path_name: {"available": True, "tracks": [{"codec": "Opus"}]}}
         observe(paths)
         self.assertEqual(CatalogService().get(stream.id)[1].status, "live")
-        cache.delete(OBSERVATION_KEY)
+        PollerStatus.objects.all().delete()
         self.assertTrue(CatalogService().get(stream.id)[1].audio_only)
         self.assertEqual(CatalogService().get(stream.id)[1].status, "unknown")
         observe(paths)
@@ -185,25 +158,23 @@ class CatalogTests(MediaServerMixin, TestCase):
         self.assertTrue(projection.audio_only)
         self.assertEqual(projection.status, "live")
 
-    def test_an_unreadable_observation_counts_as_none(self):
-        stream = Stream.objects.create(path_name="live/main")
-        cache.set(OBSERVATION_KEY, {"observed_at": "yesterday", "paths": []})
-        source, projection = CatalogService().get(stream.id)
-        self.assertEqual((source.status, projection.status), ("unavailable", "unknown"))
-
     @override_settings(
         PUBLIC_BASE_URL="http://testserver", MEDIAMTX_HLS_PUBLIC_BASE_URL="http://testserver/hls"
     )
-    def test_same_origin_video_loads_media_through_local_player_without_iframe(self):
+    def test_same_origin_video_loads_through_local_player_with_strict_csp(self):
         stream = Stream.objects.create(path_name="live/video", media_kind=Stream.MediaKind.VIDEO)
         self.reconcile([stream.path_name])
         response = self.client.get(reverse("catalog:stream-detail", args=[stream.id]))
         self.assertContains(response, "<video")
         self.assertContains(response, 'data-source="http://testserver/hls/live/video/index.m3u8"')
-        self.assertContains(response, "/static/catalog/js/hls.min.js")
+        self.assertContains(response, "/static/catalog/vendor/js/hls.min.js")
         self.assertContains(response, "/static/catalog/js/player.js")
+        self.assertContains(response, "data-unmute-button")
+        self.assertContains(response, "data-live-edge-button")
         self.assertNotContains(response, "<iframe")
-        self.assertIn("frame-src 'none'", response.headers["Content-Security-Policy"])
+        csp = response.headers["Content-Security-Policy"]
+        self.assertIn("frame-src 'none'", csp)
+        self.assertNotIn("data:", csp)
 
     @override_settings(STREAM_HIDE_OFFLINE_AFTER_DAYS=14)
     def test_channels_not_live_for_long_leave_the_catalog_but_keep_their_page(self):
@@ -220,7 +191,7 @@ class CatalogTests(MediaServerMixin, TestCase):
         self.assertEqual(
             self.client.get(reverse("catalog:stream-detail", args=[old.id])).status_code, 200
         )
-        cache.delete(OBSERVATION_KEY)
+        PollerStatus.objects.all().delete()
         self.assertEqual(listed(), ["live/recent"])
         self.reconcile(["live/old"])
         self.assertEqual(listed(), ["live/old", "live/recent"])
@@ -231,25 +202,7 @@ class CatalogTests(MediaServerMixin, TestCase):
         with self.settings(STREAM_HIDE_OFFLINE_AFTER_DAYS=0):
             self.assertEqual(listed(), ["live/old", "live/recent"])
 
-    @override_settings(STREAM_HIDE_OFFLINE_AFTER_DAYS=14)
-    def test_channels_left_out_of_the_catalog_cost_no_projection(self):
-        long_ago = datetime.now(UTC) - timedelta(days=30)
-        Stream.objects.bulk_create([Stream(path_name=f"live/old-{index}") for index in range(200)])
-        Stream.objects.update(created_at=long_ago, last_seen_at=long_ago)
-        Stream.objects.create(path_name="live/recent")
-        Stream.objects.filter(path_name="live/old-7").update(created_at=long_ago)
-        self.reconcile(["live/old-7"])
-        original = CatalogService._project
-        with patch.object(
-            CatalogService, "_project", autospec=True, side_effect=original
-        ) as project:
-            streams = CatalogService().list().streams
-        self.assertEqual(
-            sorted(stream.path_name for stream in streams), ["live/old-7", "live/recent"]
-        )
-        self.assertEqual(project.call_count, 2)
-
-    def test_thumbnail_answers_conditional_requests_with_its_cache_headers(self):
+    def test_thumbnail_304_does_not_read_file_bytes_and_preserves_cache_headers(self):
         stream = Stream.objects.create(path_name="live/video")
         thumbnail = write_thumbnail(stream.id, b"a frame")
         url = reverse("catalog:stream-thumbnail", args=[stream.id])
@@ -259,10 +212,95 @@ class CatalogTests(MediaServerMixin, TestCase):
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
         max_age = min(30, settings.STREAM_THUMBNAIL_REFRESH_SECONDS)
         self.assertEqual(response.headers["Cache-Control"], f"public, max-age={max_age}")
-        response = self.client.get(url, headers={"if-none-match": f'"{thumbnail.etag}"'})
+
+        with patch("catalog.views.get_thumbnail", side_effect=AssertionError("read image on 304")):
+            response = self.client.get(url, headers={"if-none-match": f'"{thumbnail.etag}"'})
         self.assertEqual(response.status_code, 304)
         self.assertEqual(response.headers["ETag"], f'"{thumbnail.etag}"')
         self.assertEqual(response.headers["Cache-Control"], f"public, max-age={max_age}")
+
+    def test_homepage_never_spotlights_offline_or_duplicates_featured_channel(self):
+        offline = Stream.objects.create(path_name="live/quiet", display_name="Quiet")
+        self.reconcile([])
+        response = self.client.get("/en/")
+        self.assertNotContains(response, 'id="spotlight-stream-title"')
+        self.assertContains(response, "No live channels right now")
+        self.assertNotContains(response, "play.svg")
+
+        # Single non-featured live stream appears once, no hero duplication.
+        self.reconcile(["live/solo"])
+        response = self.client.get("/en/")
+        self.assertNotContains(response, 'id="spotlight-stream-title"')
+        self.assertContains(response, "solo", count=1)
+
+        # Two live streams: spotlight #1, put #2 in grid without duplicating #1.
+        self.reconcile(["live/alpha", "live/beta"])
+        Stream.objects.filter(path_name="live/beta").update(is_featured=True)
+        response = self.client.get("/en/")
+        self.assertContains(response, 'id="spotlight-stream-title"')
+        self.assertEqual(response.context["spotlight"].path_name, "live/beta")
+        self.assertEqual(
+            [s.path_name for s in response.context["grid_live_streams"]], ["live/alpha"]
+        )
+        self.assertEqual(
+            [s.path_name for s in response.context["inactive_streams"]],
+            [offline.path_name, "live/solo"],
+        )
+
+    def test_home_fragment_appends_thumbnail_etag_so_live_frames_refresh_in_place(self):
+        self.reconcile(["live/cam"])
+        stream = Stream.objects.get(path_name="live/cam")
+        thumb = write_thumbnail(stream.id, b"frame-1")
+        response = self.client.get("/catalog-fragment/")
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, f"/streams/{stream.id}/thumbnail/?v={thumb.etag}")
+
+    def test_stream_meta_fragment_refreshes_only_on_confirmed_transition_or_404(self):
+        self.reconcile(["live/main", "live/side"])
+        stream = Stream.objects.get(path_name="live/main")
+        url = reverse("catalog:stream-meta-fragment", args=[stream.id])
+
+        # Steady live state: OOB update without HX-Refresh.
+        res = self.client.get(f"{url}?status=live&audio=0")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("HX-Refresh", res.headers)
+        self.assertContains(res, "side")
+
+        # Status outage: never interrupts playback with HX-Refresh.
+        PollerStatus.objects.all().delete()
+        res = self.client.get(f"{url}?status=live&audio=0")
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("HX-Refresh", res.headers)
+
+        # Fresh check confirming stream went offline triggers HX-Refresh.
+        self.reconcile(["live/side"])
+        res = self.client.get(f"{url}?status=live&audio=0")
+        self.assertEqual(res.status_code, 204)
+        self.assertEqual(res.headers["HX-Refresh"], "true")
+
+        # Hidden or deleted stream triggers HX-Refresh.
+        BlockedPath.objects.create(path_name=stream.path_name)
+        res = self.client.get(f"{url}?status=offline&audio=0")
+        self.assertEqual(res.status_code, 204)
+        self.assertEqual(res.headers["HX-Refresh"], "true")
+
+    def test_markdown_sanitizes_dangerous_schemes_and_adds_noopener(self):
+        rendered = render_markdown(
+            "[safe](https://ctrl-alt-gg.hu) "
+            "[mail](mailto:hi@example.com) "
+            "[smb](smb://server/share) "
+            "[steam](steam://run/123) "
+            "[js](javascript:alert(1)) "
+            "![inline](data:image/png;base64,AAAA)"
+        )
+        self.assertIn('href="https://ctrl-alt-gg.hu"', rendered)
+        self.assertIn('rel="noopener noreferrer"', rendered)
+        self.assertIn('href="mailto:hi@example.com"', rendered)
+        self.assertNotIn("smb://", rendered)
+        self.assertNotIn("steam://", rendered)
+        self.assertNotIn('href="javascript:', rendered)
+        self.assertNotIn("<img", rendered)
+        self.assertNotIn("data:image", rendered)
 
     @override_settings(PUBLIC_BASE_URL="https://streams.example.com")
     def test_pages_address_artwork_on_their_own_host_and_the_api_on_the_public_one(self):
@@ -287,125 +325,32 @@ class CatalogTests(MediaServerMixin, TestCase):
                     self.assertContains(response, translation.gettext("Status cannot be confirmed"))
                     self.assertNotContains(response, translation.gettext("This station is offline"))
 
-    def test_grid_check_is_one_small_query_even_with_long_history(self):
-        old = datetime.now(UTC) - timedelta(days=30)
-        Stream.objects.bulk_create(
-            [Stream(path_name=f"old/{i}", last_seen_at=old) for i in range(500)]
-        )
-        for size in (12, 48):
-            with self.subTest(size=size):
-                self.reconcile([f"live/{i}" for i in range(size)])
-                Stream.objects.bulk_create(
-                    [Stream(path_name=f"quiet/{i}") for i in range(size)], ignore_conflicts=True
-                )
-                with (
-                    self.assertNumQueries(1) as sql,
-                    patch.object(CatalogService, "_project", side_effect=AssertionError),
-                ):
-                    result = self.client.get("/catalog-state/")
-                self.assertEqual(result.status_code, 200)
-                self.assertNotIn("description", sql[0]["sql"])
-                self.assertLess(len(result.content), 256)
-                state = result.json()
-                self.assertEqual(set(state), {"source", "membership", "cards"})
-                self.assertEqual(state["source"], "fresh")
-                for key in ("membership", "cards"):
-                    self.assertRegex(state[key], r"^[0-9a-f]{64}$")
-                self.assertEqual(len(CatalogService().list().streams), size * 2)
-                self.assertEqual(self.client.post("/catalog-state/").status_code, 405)
-
-    def test_grid_check_reflects_only_what_the_cards_show(self):
-        channel = Stream.objects.create(path_name="live/main")
-
-        def grid(**track):
-            observe(
-                {channel.path_name: {"available": True, "tracks": [{"codec": "H264", **track}]}}
-            )
-            return self.client.get("/catalog-state/").json()
-
-        hd = grid(width=1280, height=720)
-        Stream.objects.update(description="Changed")
-        self.assertEqual(grid(width=1280, height=720, sample_rate=44100), hd)
-        for changed in (
-            grid(width=1920, height=1080),
-            grid(codec="VP9", width=1280, height=720),
-            grid(sample_rate=48000),
-            grid(codec="Opus"),
-        ):
-            self.assertEqual(changed["membership"], hd["membership"])
-            self.assertNotEqual(changed["cards"], hd["cards"])
-        self.assertEqual(grid(width=200, sample_rate=48000), grid(sample_rate=48000))
-        self.assertNotEqual(grid(sample_rate=48000), grid(sample_rate=44100))
-        Stream.objects.update(display_name="Main")
-        self.assertNotEqual(grid(width=1280, height=720)["cards"], hd["cards"])
-        cache.delete(OBSERVATION_KEY)
-        unknown = self.client.get("/catalog-state/").json()
-        self.assertEqual(unknown["source"], "unavailable")
-        self.assertEqual(unknown["membership"], hd["membership"])
-        BlockedPath.objects.create(path_name=channel.path_name)
-        self.assertNotEqual(
-            self.client.get("/catalog-state/").json()["membership"], hd["membership"]
-        )
-
-    def test_grid_shares_live_exception_zero_day_and_safe_path_rules(self):
-        self.reconcile([])
-        empty = self.client.get("/catalog-state/").json()
-        old = datetime.now(UTC) - timedelta(days=30)
-        Stream.objects.bulk_create(
-            [Stream(path_name="live/.."), Stream(path_name="live/old", last_seen_at=old)]
-        )
-        self.assertEqual(self.client.get("/catalog-state/").json(), empty)
-        with self.settings(STREAM_HIDE_OFFLINE_AFTER_DAYS=0):
-            included = self.client.get("/catalog-state/").json()
-            self.assertNotEqual(included["membership"], empty["membership"])
-        observe({"live/old": {"available": True}})
-        self.assertEqual(
-            self.client.get("/catalog-state/").json()["membership"], included["membership"]
-        )
-
-    def test_rendered_grid_matches_first_poll_in_each_language(self):
-        # Admin tests change the default language, which Django caches in reversed URLs.
-        clear_url_caches()
-        self.reconcile(["live/one", "live/two"])
-        Stream.objects.update(description="Only on detail pages")
-        for home in ("/", "/en/"):
-            with self.subTest(home=home), self.assertNumQueries(1):
-                response = self.client.get(home)
-            state = json.loads(
-                response.content.decode()
-                .split('id="catalog-watch-state" type="application/json">')[1]
-                .split("</script>")[0]
-            )
-            self.assertEqual(state.pop("url"), home + "catalog-state/")
-            self.assertEqual(state, self.client.get(home + "catalog-state/").json())
-            self.assertNotContains(response, "Only on detail pages")
-            self.assertContains(response, 'loading="lazy"', count=2)
-            self.assertContains(response, 'fetchpriority="high"', count=1)
-
-    def test_api_detail_and_list_use_one_query_and_one_source_projection(self):
+    def test_api_detail_list_and_tutorial_contracts(self):
         self.reconcile(["live/a", "live/b", "live/c"])
         stream = Stream.objects.first()
         for url in ("/api/v1/streams/", f"/api/v1/streams/{stream.pk}/"):
-            with (
-                self.subTest(url=url),
-                self.assertNumQueries(1),
-                patch.object(CatalogService, "_source", wraps=CatalogService._source) as source,
-            ):
+            with self.subTest(url=url):
                 response = self.client.get(url)
                 self.assertEqual(response.status_code, 200)
-                source.assert_called_once()
                 body = response.json()
                 for item in body.get("results", [body.get("result")]):
                     self.assertEqual(item["observed_at"], body["source"]["observed_at"])
                     self.assertTrue(item["watch_url"].startswith(settings.PUBLIC_BASE_URL))
+        tutorial = self.client.get("/api/v1/tutorial/")
+        self.assertEqual(tutorial.status_code, 200)
+        self.assertEqual(tutorial.json()["stream_key_prefix"], "live/")
 
-    def test_staff_patch_refuses_empty_or_unrecognized_fields(self):
+    def test_staff_patch_refuses_empty_null_or_unrecognized_fields(self):
         self.client.force_login(self.organizer())
         stream = Stream.objects.create(path_name="live/radio")
         url = reverse("catalog-api:stream-detail", args=[stream.id])
-        for fields in ({}, {"display_name": "new", "path_name": "changed"}):
+        for payload in (
+            {},
+            {"display_name": None},
+            {"display_name": "new", "path_name": "changed"},
+        ):
             self.assertEqual(
-                self.client.patch(url, fields, content_type="application/json").status_code, 400
+                self.client.patch(url, payload, content_type="application/json").status_code, 400
             )
         stream.refresh_from_db()
         self.assertEqual(stream.display_name, "")

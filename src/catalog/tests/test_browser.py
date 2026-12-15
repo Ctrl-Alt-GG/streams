@@ -1,8 +1,7 @@
 """
-The player and the status checks in a browser, with streams that the tests encode themselves: a
-video that plays, audio that starts when asked, playback that recovers after the stream failed,
-and a page that comes back from the back/forward cache. They need Playwright's Chromium
-(`uv run playwright install chromium`) and STREAMS_BROWSER_TESTS=1, and run with `--tag browser`.
+End-to-end browser tests in headless Chromium (`STREAMS_BROWSER_TESTS=1 --tag browser`).
+Encodes VP9/Opus fMP4 HLS streams locally to exercise autoplay, unmute overlay, audio controls,
+network recovery without page reloads, bfcache navigation, and admin actions.
 """
 
 import functools
@@ -14,17 +13,16 @@ from fractions import Fraction
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import skipUnless
+from unittest.mock import patch
 
 import av
 from django.conf import settings
 from django.contrib.staticfiles.testing import StaticLiveServerTestCase
-from django.core.cache import cache
 from django.test import override_settings, tag
 from django.urls import reverse
 
-from catalog.models import Stream
-from catalog.services.observations import OBSERVATION_KEY
-from catalog.tests.support import MediaServerMixin, observe
+from catalog.models import PollerStatus, Stream
+from catalog.tests.support import FakeMediaServer, MediaServerMixin, live_video, observe
 from config.settings.base import content_security_policy
 
 BROWSER_TESTS = os.environ.get("STREAMS_BROWSER_TESTS") == "1"
@@ -36,10 +34,7 @@ WAIT_MS = 20_000
 
 
 def encode_hls(directory: Path, *, video: bool) -> None:
-    """
-    A short HLS stream in fMP4 segments, as MediaMTX serves them. VP9 and Opus, which the
-    open-source Chromium of the tests decodes, stand in for H.264 and AAC.
-    """
+    """Encode a short VP9 + Opus fMP4 HLS stream playable by headless Chromium."""
     directory.mkdir(parents=True)
     options = {
         "hls_time": "1",
@@ -83,8 +78,6 @@ def encode_hls(directory: Path, *, video: bool) -> None:
 
 
 class MediaServer(ThreadingHTTPServer):
-    """Serves the encoded streams as the media server's HLS address, which another origin is."""
-
     failing = False
     playlist_requests = 0
 
@@ -113,7 +106,6 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
     def setUpClass(cls):
         from playwright.sync_api import sync_playwright
 
-        # Playwright runs an event loop in this thread, where Django otherwise refuses queries.
         os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
         super().setUpClass()
         cls.media_root = Path(tempfile.mkdtemp())
@@ -144,7 +136,6 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
         del os.environ["DJANGO_ALLOW_ASYNC_UNSAFE"]
 
     def setUp(self):
-        cache.clear()
         self.media.failing = False
         self.media.playlist_requests = 0
         self.video = Stream.objects.create(path_name="live/video")
@@ -158,9 +149,19 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
         self.context = self.browser.new_context()
         self.page = self.context.new_page()
         self.page.set_default_timeout(WAIT_MS)
+        self.csp_violations: list[str] = []
+        self.page.on(
+            "console",
+            lambda msg: (
+                self.csp_violations.append(msg.text)
+                if "Content Security Policy" in msg.text
+                else None
+            ),
+        )
 
     def tearDown(self):
         self.context.close()
+        self.assertEqual(self.csp_violations, [])
 
     def open(self, stream: Stream) -> None:
         self.page.goto(self.live_server_url + reverse("catalog:stream-detail", args=[stream.id]))
@@ -173,10 +174,15 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
             }"""
         )
 
-    def test_a_live_video_plays_by_itself(self):
+    def test_live_video_autoplays_and_unmute_overlay_dismisses_on_click(self):
         self.open(self.video)
         self.wait_until_playing()
         self.assertEqual(self.page.locator("video").evaluate("video => video.videoWidth"), 320)
+        unmute = self.page.locator("[data-unmute-button]")
+        unmute.wait_for(state="visible")
+        unmute.click()
+        unmute.wait_for(state="hidden")
+        self.assertFalse(self.page.locator("video").evaluate("video => video.muted"))
 
     def test_audio_plays_once_the_visitor_starts_it(self):
         self.open(self.radio)
@@ -184,6 +190,10 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
         self.assertTrue(player.evaluate("audio => audio.paused"))
         self.page.locator("[data-audio-start]").click()
         self.wait_until_playing()
+        self.assertEqual(
+            self.page.locator("[data-audio-live-indicator]").get_attribute("data-playing"),
+            "true",
+        )
 
     def test_playback_recovers_when_the_stream_is_back_without_reloading_the_page(self):
         self.media.failing = True
@@ -191,9 +201,7 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
         self.page.evaluate("() => { window.loadedOnce = true; }")
         self.page.locator("[data-audio-start]").click()
         self.page.locator("[data-player-message]").wait_for(state="visible")
-        # The status source is gone too, as during a Redis restart: an unknown status is no
-        # reason to give up the audio the visitor started.
-        cache.delete(OBSERVATION_KEY)
+        PollerStatus.objects.all().delete()
         self.media.failing = False
         self.wait_until_playing()
         self.assertTrue(self.page.evaluate("() => window.loadedOnce === true"))
@@ -207,7 +215,7 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
         self.page.go_back()
         self.wait_until_playing()
 
-    def test_hidden_stream_keeps_its_address_until_a_new_check_confirms_absence(self):
+    def test_admin_delete_checks_mediamtx_on_demand_before_removing_stream(self):
         self.video.display_name = "Main stage"
         self.video.description = "Finals"
         self.video.save_overlay(["display_name", "description"])
@@ -222,14 +230,15 @@ class PlayerBrowserTests(MediaServerMixin, StaticLiveServerTestCase):
             self.page.locator('select[name="action"]').select_option(action)
             self.page.locator('button[name="index"]').first.click()
 
-        submit("hide_streams")
-        self.reconcile([self.video.path_name])
-        submit("unhide_streams")
-        submit("delete_absent_streams")
+        present = FakeMediaServer(active=[live_video(self.video.path_name)])
+        with patch("catalog.services.streams.MediaMTXClient", return_value=present):
+            submit("delete_absent_streams")
         self.video.refresh_from_db()
         self.assertEqual(
             (self.video.display_name, self.video.description), ("Main stage", "Finals")
         )
-        self.reconcile([])
-        submit("delete_absent_streams")
+
+        absent = FakeMediaServer()
+        with patch("catalog.services.streams.MediaMTXClient", return_value=absent):
+            submit("delete_absent_streams")
         self.assertFalse(Stream.objects.filter(pk=self.video.id).exists())

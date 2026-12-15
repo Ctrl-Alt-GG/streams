@@ -1,29 +1,45 @@
-import base64
+"""
+Filesystem-backed WebP thumbnail storage and hardened PyAV HLS frame capture.
+
+The isolated `capture` worker writes raw `.webp` files into `STREAM_THUMBNAIL_DIR` (a bounded
+tmpfs volume in Compose, mounted read-only into `web`) and reads the live video list from
+`STREAM_CAPTURE_TARGETS_FILE` (mounted read-only from `poller`). Web serves raw bytes directly
+and computes ETags via `os.stat()` so `304 Not Modified` responses never read the image file.
+"""
+
 import functools
 import json
-from collections.abc import Iterable, Iterator
+import logging
+import os
+import re
+import tempfile
+import time
+from collections.abc import Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from io import BytesIO
-from math import ceil
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 from django.conf import settings
 from django.contrib.staticfiles import finders
 from django.contrib.staticfiles.storage import staticfiles_storage
-from django.core.cache import cache
 
-from catalog.services.cache import cache_lock, read_public_cache
 from catalog.services.media import effective_media_kind
 from catalog.services.observations import Observation
 
-THUMBNAIL_SCHEMA_VERSION = 4
+logger = logging.getLogger(__name__)
+
 THUMBNAIL_SIZE = (640, 360)
 THUMBNAIL_ASSET_MANIFEST = "catalog/thumbnails/manifest.json"
 THUMBNAIL_CONTENT_TYPE = "image/webp"
+MAX_THUMBNAIL_BYTES = 1_048_576
+MAX_DECODE_PIXELS = 8_294_400
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 ThumbnailKind = Literal["frame", "fallback", "offline", "audio"]
 
@@ -33,7 +49,13 @@ class CachedThumbnail:
     content: bytes
     content_type: str
     etag: str
-    generated_at: str
+    generated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureTarget:
+    stream_id: str
+    path_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,139 +65,213 @@ class ThumbnailAssetManifest:
     offline: str
 
 
-def _cache_key(stream_id: object) -> str:
-    return f"catalog:thumbnail:v{THUMBNAIL_SCHEMA_VERSION}:{stream_id}"
+def thumbnail_dir() -> Path:
+    return Path(settings.STREAM_THUMBNAIL_DIR)
 
 
-def _lock_key(stream_id: object) -> str:
-    return f"catalog:thumbnail-lock:v{THUMBNAIL_SCHEMA_VERSION}:{stream_id}"
+def capture_targets_file() -> Path:
+    return Path(settings.STREAM_CAPTURE_TARGETS_FILE)
 
 
-def _timestamp_key(stream_id: object) -> str:
-    return f"{_cache_key(stream_id)}:generated-at"
+def _thumbnail_path(stream_id: object) -> Path | None:
+    stem = str(stream_id)
+    if not _SAFE_ID_RE.fullmatch(stem):
+        return None
+    root = thumbnail_dir()
+    candidate = root / f"{stem}.webp"
+    if candidate.parent != root:
+        return None
+    return candidate
 
 
-def _attempt_key(stream_id: object) -> str:
-    return f"{_cache_key(stream_id)}:dispatched-at"
+def _stat_fresh_thumbnail(stream_id: object) -> tuple[Path, os.stat_result] | None:
+    path = _thumbnail_path(stream_id)
+    if path is None:
+        return None
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    if stat.st_size <= 0 or stat.st_size > MAX_THUMBNAIL_BYTES:
+        return None
+    age = time.time() - stat.st_mtime
+    if age > settings.STREAM_THUMBNAIL_CACHE_SECONDS:
+        return None
+    return path, stat
+
+
+def _etag_from_stat(stat: os.stat_result) -> str:
+    return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+
+
+def get_thumbnail_etag(stream_id: object) -> str | None:
+    """Return a strong ETag for a fresh thumbnail using `stat()` only, without reading bytes."""
+    found = _stat_fresh_thumbnail(stream_id)
+    if found is None:
+        return None
+    return _etag_from_stat(found[1])
+
+
+def get_thumbnail_mtime(stream_id: object) -> datetime | None:
+    found = _stat_fresh_thumbnail(stream_id)
+    if found is None:
+        return None
+    return datetime.fromtimestamp(found[1].st_mtime, tz=UTC)
 
 
 def get_thumbnail(stream_id: object) -> CachedThumbnail | None:
-    payload = read_public_cache(_cache_key(stream_id))
-    if not isinstance(payload, dict):
+    found = _stat_fresh_thumbnail(stream_id)
+    if found is None:
         return None
-    if (
-        payload.get("schema_version") != THUMBNAIL_SCHEMA_VERSION
-        or payload.get("content_type") != THUMBNAIL_CONTENT_TYPE
-        or not isinstance(payload.get("content"), str)
-        or not isinstance(payload.get("etag"), str)
-        or not isinstance(payload.get("generated_at"), str)
-    ):
-        return None
+    path, stat = found
     try:
-        content = base64.b64decode(payload["content"], validate=True)
-    except ValueError:
+        content = path.read_bytes()
+    except OSError:
         return None
-    if not content:
+    if not content or len(content) > MAX_THUMBNAIL_BYTES:
         return None
     return CachedThumbnail(
         content=content,
-        content_type=payload["content_type"],
-        etag=payload["etag"],
-        generated_at=payload["generated_at"],
+        content_type=THUMBNAIL_CONTENT_TYPE,
+        etag=_etag_from_stat(stat),
+        generated_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
     )
 
 
 def write_thumbnail(
     stream_id: object,
     content: bytes,
+    *,
+    generated_at: datetime | None = None,
 ) -> CachedThumbnail:
-    generated_at = datetime.now(UTC).isoformat()
-    etag = sha256(content).hexdigest()
-    payload = {
-        "schema_version": THUMBNAIL_SCHEMA_VERSION,
-        "content": base64.b64encode(content).decode("ascii"),
-        "content_type": THUMBNAIL_CONTENT_TYPE,
-        "etag": etag,
-        "generated_at": generated_at,
-    }
-    cache.set(
-        _cache_key(stream_id),
-        payload,
-        timeout=settings.STREAM_THUMBNAIL_CACHE_SECONDS,
-    )
-    cache.set(
-        _timestamp_key(stream_id), generated_at, timeout=settings.STREAM_THUMBNAIL_CACHE_SECONDS
-    )
+    if not content or len(content) > MAX_THUMBNAIL_BYTES:
+        raise ValueError("Thumbnail payload is empty or exceeds size limit.")
+    path = _thumbnail_path(stream_id)
+    if path is None:
+        raise ValueError("Invalid stream identifier for thumbnail path.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".thumb-", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        if generated_at is not None:
+            ts = generated_at.timestamp()
+            os.utime(tmp_path, (ts, ts))
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    stat = path.stat()
     return CachedThumbnail(
         content=content,
         content_type=THUMBNAIL_CONTENT_TYPE,
-        etag=etag,
-        generated_at=generated_at,
+        etag=_etag_from_stat(stat),
+        generated_at=datetime.fromtimestamp(stat.st_mtime, tz=UTC),
     )
 
 
 def delete_thumbnails(stream_ids: Iterable[object]) -> None:
-    keys = [
-        key
-        for stream_id in stream_ids
-        for key in (_cache_key(stream_id), _timestamp_key(stream_id), _attempt_key(stream_id))
-    ]
-    if keys:
-        cache.delete_many(keys)
+    for stream_id in stream_ids:
+        path = _thumbnail_path(stream_id)
+        if path is not None:
+            # Web mounts the thumbnail volume read-only; capture prunes stale files.
+            with suppress(OSError):
+                path.unlink(missing_ok=True)
 
 
-def _timestamp(timestamp: object) -> datetime | None:
-    if not isinstance(timestamp, str):
-        return None
+def thumbnail_needs_refresh(stream_id: object, *, now: datetime | None = None) -> bool:
+    generated_at = get_thumbnail_mtime(stream_id)
+    if generated_at is None:
+        return True
+    current = now or datetime.now(UTC)
+    return (current - generated_at).total_seconds() >= settings.STREAM_THUMBNAIL_REFRESH_SECONDS
+
+
+def prune_thumbnails(active_ids: set[str] | None = None) -> int:
+    """Remove expired thumbnails and thumbnails for streams no longer in active live targets."""
+    root = thumbnail_dir()
+    if not root.exists():
+        return 0
+    now_ts = time.time()
+    max_age = settings.STREAM_THUMBNAIL_CACHE_SECONDS
+    removed = 0
+    for entry in root.iterdir():
+        if entry.suffix != ".webp" or not entry.is_file():
+            continue
+        try:
+            expired = (now_ts - entry.stat().st_mtime) > max_age
+        except OSError:
+            continue
+        if expired or (active_ids is not None and entry.stem not in active_ids):
+            try:
+                entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+def write_capture_targets(targets: Iterable[CaptureTarget]) -> None:
+    """Atomically publish the live video stream list read by the isolated capture worker."""
+    target_path = capture_targets_file()
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "updated_at": datetime.now(UTC).isoformat(),
+        "streams": [{"id": target.stream_id, "path_name": target.path_name} for target in targets],
+    }
+    encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".targets-", suffix=".tmp", dir=target_path.parent)
+    tmp_path = Path(tmp_name)
     try:
-        generated_at = datetime.fromisoformat(timestamp)
-    except ValueError:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encoded)
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def read_capture_targets() -> tuple[CaptureTarget, ...] | None:
+    """
+    Read the live video list written by `poller`. Returns `None` if missing, unreadable,
+    or older than `MEDIAMTX_SNAPSHOT_RETENTION_SECONDS`.
+    """
+    target_path = capture_targets_file()
+    try:
+        raw = json.loads(target_path.read_bytes())
+    except OSError, ValueError:
         return None
-    return generated_at if generated_at.tzinfo is not None else generated_at.replace(tzinfo=UTC)
-
-
-def _due(generated_at: datetime | None, now: datetime) -> bool:
-    return (
-        generated_at is None
-        or (now - generated_at).total_seconds() >= settings.STREAM_THUMBNAIL_REFRESH_SECONDS
-    )
-
-
-def thumbnail_needs_refresh(stream_id: object) -> bool:
-    return _due(_timestamp(cache.get(_timestamp_key(stream_id))), datetime.now(UTC))
-
-
-def due_thumbnails(stream_ids: Iterable[str], now: datetime) -> Iterator[tuple[datetime, str]]:
-    """Frame age determines eligibility. Rank due videos by their last activity."""
-    keys = [(pk, _timestamp_key(pk), _attempt_key(pk)) for pk in stream_ids]
-    if not keys:
-        return
-    values = cache.get_many([key for _, frame, attempt in keys for key in (frame, attempt)])
-    oldest = datetime.min.replace(tzinfo=UTC)
-    for pk, frame, attempt in keys:
-        generated = _timestamp(values.get(frame))
-        if _due(generated, now):
-            dispatched = _timestamp(values.get(attempt))
-            yield max(generated or oldest, dispatched or oldest), pk
-
-
-def record_dispatch(stream_id: str, now: datetime, population: int) -> None:
-    # Remember failures across a full rotation, with a second rotation for scheduler jitter.
-    scans = ceil(population / settings.STREAM_THUMBNAIL_CAPTURES_PER_SCAN)
-    cache.set(
-        _attempt_key(stream_id),
-        now.isoformat(),
-        timeout=2 * scans * settings.STREAM_THUMBNAIL_SCAN_SECONDS,
-    )
+    if not isinstance(raw, dict) or not isinstance(raw.get("streams"), list):
+        return None
+    updated_at_raw = raw.get("updated_at")
+    if isinstance(updated_at_raw, str):
+        try:
+            updated_at = datetime.fromisoformat(updated_at_raw)
+        except ValueError:
+            return None
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=UTC)
+        age = (datetime.now(UTC) - updated_at).total_seconds()
+        if age > settings.MEDIAMTX_SNAPSHOT_RETENTION_SECONDS:
+            return None
+    targets: list[CaptureTarget] = []
+    for item in raw["streams"]:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and isinstance(item.get("path_name"), str)
+            and _SAFE_ID_RE.fullmatch(item["id"])
+        ):
+            targets.append(CaptureTarget(stream_id=item["id"], path_name=item["path_name"]))
+    return tuple(targets)
 
 
 def desired_thumbnail_kind(
     observation: Observation | None, path_name: str, media_kind: str
 ) -> ThumbnailKind:
-    """
-    What a stream's thumbnail shows: a frame of a live video, or else artwork. Without a check of
-    the media server, an audio stream keeps its audio artwork, and the others the fallback.
-    """
     path = observation.path(path_name) if observation is not None else None
     if effective_media_kind(media_kind, path) == "audio":
         return "audio"
@@ -184,24 +280,41 @@ def desired_thumbnail_kind(
     return "frame" if path.available else "offline"
 
 
-def thumbnail_lock(stream_id: object):
-    return cache_lock(_lock_key(stream_id), settings.STREAM_THUMBNAIL_LOCK_SECONDS)
+def build_av_capture_options() -> dict[str, str]:
+    """Build hardened FFmpeg/PyAV demuxer and decoder options passed into `av.open()`."""
+    timeout = settings.STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS
+    options = {
+        "rw_timeout": str(round(timeout * 1_000_000)),
+        "protocol_whitelist": "http,https,tcp,tls",
+        "tls_verify": "1" if settings.MEDIAMTX_HLS_VERIFY_TLS else "0",
+        "max_pixels": str(MAX_DECODE_PIXELS),
+        "threads": "1",
+        "probesize": "1048576",
+        "analyzeduration": "2000000",
+    }
+    if settings.MEDIAMTX_HLS_CA_BUNDLE:
+        options["ca_file"] = settings.MEDIAMTX_HLS_CA_BUNDLE
+    return options
 
 
 def capture_thumbnail(hls_url: str) -> bytes:
+    parsed = urlsplit(hls_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("HLS capture URL must use http or https.")
+
     import av
     from PIL import Image, ImageOps
 
     timeout = settings.STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS
-    options = {"rw_timeout": str(round(timeout * 1_000_000))}
+    options = build_av_capture_options()
     with av.open(hls_url, options=options, timeout=(timeout, timeout)) as container:
         if not container.streams.video:
             raise ValueError("The stream does not contain a video track.")
         video_stream = container.streams.video[0]
         video_stream.codec_context.thread_count = 1
-        video_stream.codec_context.options = {"max_pixels": "8294400"}
+        video_stream.codec_context.options = {"max_pixels": str(MAX_DECODE_PIXELS)}
         for frame in container.decode(video_stream):
-            if frame.width * frame.height > 8_294_400:
+            if frame.width * frame.height > MAX_DECODE_PIXELS:
                 raise ValueError("Video frame exceeds the thumbnail decoder pixel limit.")
             image = ImageOps.pad(
                 frame.to_image().convert("RGB"),
@@ -214,9 +327,8 @@ def capture_thumbnail(hls_url: str) -> bytes:
     raise ValueError("The stream ended before a video frame was decoded.")
 
 
-# Artwork is addressed relative to the site on the catalog's own pages, which then work on every
-# allowed host name, as their Content-Security-Policy only allows images of the page's origin. The
-# API (`public`) gives full addresses on PUBLIC_BASE_URL, for the other systems that show them.
+# Artwork is addressed relative to the site on catalog HTML pages (matching CSP img-src 'self').
+# API responses (`public=True`) emit absolute URLs under PUBLIC_BASE_URL for external consumers.
 
 
 def fallback_thumbnail_url(seed: str, *, public: bool = True) -> str:

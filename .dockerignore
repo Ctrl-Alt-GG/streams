@@ -8,6 +8,8 @@ __pycache__
 *.py[cod]
 data
 db.sqlite3
+node_modules
 staticfiles
+var
 generated_static/*
 !generated_static/.gitkeep

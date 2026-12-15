@@ -195,8 +195,10 @@ tempCodeRunnerFile.py
 .django_tailwind_cli/
 generated_static/*
 !generated_static/.gitkeep
+node_modules/
 staticfiles/
 data/
+var/
 
 # Local configuration
 .env

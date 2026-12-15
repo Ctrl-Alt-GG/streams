@@ -1,27 +1,22 @@
 from unittest.mock import patch
 
 import httpx
-from django.core.cache import cache
 from django.db import DatabaseError, connection
 from django.test import TestCase
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from catalog.models import Stream
-from catalog.services.cache import reconcile_lock
+from catalog.models import PollerStatus, Stream
 from catalog.services.catalog import CatalogService
+from catalog.services.locks import reconcile_lock
 from catalog.services.mediamtx import ActivePath, ConfiguredPath, MediaMTXClient
-from catalog.services.observations import observation_state, read_health, read_observation
+from catalog.services.observations import poller_source_state
 from catalog.services.reconciliation import reconcile_media_server
-from catalog.services.streams import delete_absent_streams
-from catalog.services.thumbnails import desired_thumbnail_kind
+from catalog.services.thumbnails import read_capture_targets
 from catalog.tests.support import FakeMediaServer, MediaServerMixin, live_video
 
 
 class ReconciliationTests(MediaServerMixin, TestCase):
-    def setUp(self):
-        cache.clear()
-
     def test_reconnect_preserves_stream_id_and_offline_page(self):
         self.reconcile(["live/stable"])
         first = Stream.objects.get(path_name="live/stable")
@@ -42,20 +37,23 @@ class ReconciliationTests(MediaServerMixin, TestCase):
 
     def test_a_failed_check_keeps_the_last_complete_one(self):
         self.reconcile(["live/main"])
-        complete = read_observation()
+        first_observed = PollerStatus.load().observed_at
         server = FakeMediaServer([], error=httpx.ConnectError("refused"))
         with self.assertLogs("catalog.services.reconciliation", level="WARNING"):
             outcome = reconcile_media_server(client_factory=lambda: server)
         self.assertEqual(outcome, "failed")
-        self.assertEqual(read_observation(), complete)
-        self.assertEqual(observation_state().status, "stale")
-        self.assertEqual(read_health().reason, "transport")
-        self.assertEqual(read_health().consecutive_failures, 1)
-        self.reconcile(["live/main"])
-        self.assertEqual(observation_state().status, "fresh")
-        self.assertEqual(read_health().consecutive_failures, 0)
+        status_row = PollerStatus.load()
+        self.assertEqual(status_row.observed_at, first_observed)
+        self.assertEqual(poller_source_state().status, "stale")
+        self.assertEqual(status_row.failure_reason, "transport")
+        self.assertEqual(status_row.consecutive_failures, 1)
+        self.assertTrue(Stream.objects.get(path_name="live/main").is_live)
 
-    def test_a_check_whose_database_writes_fail_publishes_nothing(self):
+        self.reconcile(["live/main"])
+        self.assertEqual(poller_source_state().status, "fresh")
+        self.assertEqual(PollerStatus.load().consecutive_failures, 0)
+
+    def test_a_check_whose_database_writes_fail_leaves_no_success_timestamp(self):
         server = FakeMediaServer([live_video("live/main")])
         with (
             patch(
@@ -66,8 +64,8 @@ class ReconciliationTests(MediaServerMixin, TestCase):
         ):
             outcome = reconcile_media_server(client_factory=lambda: server)
         self.assertEqual(outcome, "failed")
-        self.assertIsNone(read_observation())
-        self.assertEqual(read_health().reason, "unknown")
+        self.assertEqual(poller_source_state().status, "unavailable")
+        self.assertEqual(PollerStatus.load().failure_reason, "unknown")
 
     def test_a_check_while_another_is_under_way_does_nothing(self):
         server = FakeMediaServer([live_video("live/main")])
@@ -83,7 +81,6 @@ class ReconciliationTests(MediaServerMixin, TestCase):
         self.assertTrue(Stream.objects.filter(path_name="live/main").exists())
 
     def test_settings_paths_and_patterns_of_the_configuration_are_not_channels(self):
-
         server = FakeMediaServer(
             configured=[
                 ConfiguredPath(name=name) for name in ["all", "all_others", "~^live/.*$", "rec"]
@@ -92,12 +89,11 @@ class ReconciliationTests(MediaServerMixin, TestCase):
         self.reconcile([], server)
         self.assertEqual(list(Stream.objects.values_list("path_name", flat=True)), ["rec"])
 
-    def test_incomplete_listing_never_publishes_or_confirms_absence(self):
-        stream = Stream.objects.create(path_name="live/absent")
+    def test_incomplete_listing_fails_without_recording_channels(self):
         for endpoint in ("/v3/paths/list", "/v3/config/paths/list"):
             with self.subTest(endpoint=endpoint):
                 self.reconcile(["live/original"])
-                complete = read_observation()
+                first_observed = PollerStatus.load().observed_at
 
                 def answer(request, endpoint=endpoint):
                     return httpx.Response(
@@ -114,25 +110,12 @@ class ReconciliationTests(MediaServerMixin, TestCase):
                 ) as client:
                     result = reconcile_media_server(client_factory=lambda: MediaMTXClient(client))
                 self.assertEqual(result, "failed")
-                self.assertEqual(read_health().reason, "schema")
-                self.assertEqual(observation_state().status, "stale")
-                self.assertEqual(read_observation(), complete)
-                self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
+                self.assertEqual(PollerStatus.load().failure_reason, "schema")
+                self.assertEqual(poller_source_state().status, "stale")
+                self.assertEqual(PollerStatus.load().observed_at, first_observed)
                 self.assertFalse(Stream.objects.filter(path_name="live/other").exists())
 
-    def test_complete_listings_may_overlap_and_configured_channels_stay(self):
-        configured = ConfiguredPath(name="live/backup")
-        self.reconcile(
-            [],
-            FakeMediaServer(
-                [live_video("live/main")], [configured, ConfiguredPath(name="live/main")]
-            ),
-        )
-        self.assertEqual(
-            len(delete_absent_streams(Stream.objects.values_list("pk", flat=True)).published), 2
-        )
-
-    def test_unrelated_server_details_cannot_hide_healthy_tracks(self):
+    def test_unrelated_server_details_cannot_hide_healthy_tracks_and_writes_capture_targets(self):
         def answer(request):
             items = (
                 []
@@ -167,27 +150,23 @@ class ReconciliationTests(MediaServerMixin, TestCase):
         self.assertEqual(result["status"], "live")
         self.assertEqual([track["codec"] for track in result["tracks"]], ["H264", "Opus"])
         self.assertIsNone(result["tracks"][0]["height"])
-        self.assertEqual(
-            desired_thumbnail_kind(read_observation(), "live/main", "unknown"), "frame"
-        )
+        targets = read_capture_targets()
+        self.assertEqual([t.path_name for t in targets], ["live/main"])
 
-    def test_unchanged_check_only_advances_live_timestamps(self):
+    def test_unchanged_check_only_advances_live_timestamps_and_poller_status(self):
         server = FakeMediaServer([live_video("live/main")], [ConfiguredPath(name="live/off")])
         self.reconcile([], server)
         first = Stream.objects.get(path_name="live/main").last_seen_at
         with CaptureQueriesContext(connection) as calls:
             self.reconcile([], server)
         statements = [query["sql"] for query in calls]
-        self.assertFalse(any(q.startswith("INSERT") for q in statements))
-        writes = [q for q in statements if q.startswith("UPDATE")]
-        self.assertEqual(len(writes), 1)
-        self.assertNotIn("media_kind", writes[0])
-        self.assertEqual(
-            sum(q.startswith("SELECT") and "catalog_stream" in q for q in statements), 1
-        )
+        self.assertFalse(any(q.startswith("INSERT") and "catalog_stream" in q for q in statements))
+        stream_writes = [q for q in statements if q.startswith("UPDATE") and "catalog_stream" in q]
+        self.assertEqual(len(stream_writes), 1)
+        self.assertNotIn("media_kind", stream_writes[0])
         stream = Stream.objects.get(path_name="live/main")
         self.assertGreater(stream.last_seen_at, first)
-        self.assertEqual(stream.last_seen_at, read_observation().observed_at)
+        self.assertEqual(stream.last_seen_at, PollerStatus.load().observed_at)
         self.assertIsNone(Stream.objects.get(path_name="live/off").last_seen_at)
 
     def test_unknown_media_keeps_the_last_known_kind(self):

@@ -1,4 +1,4 @@
-name: Publish images
+name: Publish image
 
 on:
   push:
@@ -20,15 +20,6 @@ jobs:
   publish:
     needs: checks
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        include:
-          - component: web
-            description: "Streams web: network-private Django directory for streams served by an external MediaMTX deployment."
-          - component: worker
-            description: "Streams Celery worker: processes the status and thumbnail queues for the Ctrl-Alt-GG streams directory."
-          - component: beat
-            description: "Streams Celery beat: schedules periodic tasks for the Ctrl-Alt-GG streams directory."
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -46,18 +37,17 @@ jobs:
         with:
           context: .
           file: docker/Dockerfile
-          target: ${{ matrix.component }}
           push: true
           provenance: mode=max
           annotations: |
-            index:org.opencontainers.image.description=${{ matrix.description }}
-            manifest:org.opencontainers.image.description=${{ matrix.description }}
+            index:org.opencontainers.image.description=Ctrl-Alt-GG Streams: network-private Django stream directory, MediaMTX poller, and isolated HLS thumbnail capture worker.
+            manifest:org.opencontainers.image.description=Ctrl-Alt-GG Streams: network-private Django stream directory, MediaMTX poller, and isolated HLS thumbnail capture worker.
           tags: |
-            ghcr.io/${{ steps.image.outputs.namespace }}/streams-${{ matrix.component }}:${{ github.ref_name }}
-            ghcr.io/${{ steps.image.outputs.namespace }}/streams-${{ matrix.component }}:latest
+            ghcr.io/${{ steps.image.outputs.namespace }}/streams:${{ github.ref_name }}
+            ghcr.io/${{ steps.image.outputs.namespace }}/streams:latest
       - name: Attest OCI image provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/${{ steps.image.outputs.namespace }}/streams-${{ matrix.component }}
+          subject-name: ghcr.io/${{ steps.image.outputs.namespace }}/streams
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true

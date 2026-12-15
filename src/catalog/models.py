@@ -1,8 +1,9 @@
 import uuid
 from collections.abc import Iterable
+from datetime import datetime
 
 from django.core.exceptions import ValidationError
-from django.db import models
+from django.db import models, transaction
 from django.utils.translation import gettext_lazy as _
 
 
@@ -32,13 +33,12 @@ class BlockedPath(models.Model):
 
 class Stream(models.Model):
     """
-    A channel of the catalog. Its fields have two writers, which never write each other's:
-    organizers change the editorial fields (`save_overlay`), and the check of the media server
-    creates streams and records what it observes (`catalog.services.reconciliation`), with bulk
-    writes of exactly those fields.
+    A channel of the catalog. Its fields have two disjoint writers: organizers update the
+    editorial fields (`save_overlay`), while the media server poller creates channels and
+    updates the observed live fields (`catalog.services.reconciliation`).
     """
 
-    EDITORIAL_FIELDS = frozenset({"display_name", "description"})
+    EDITORIAL_FIELDS = frozenset({"display_name", "description", "is_featured"})
 
     class MediaKind(models.TextChoices):
         UNKNOWN = "unknown", _("Unknown")
@@ -59,8 +59,16 @@ class Stream(models.Model):
         help_text=_("Markdown is supported."),
         verbose_name=_("Description"),
     )
-    # When the media server last had the path live. The catalog leaves out a channel that has
-    # been offline for long, without changing its address.
+    is_featured = models.BooleanField(
+        default=False,
+        verbose_name=_("Featured"),
+        help_text=_("Spotlight this channel on the homepage while it is live."),
+    )
+    is_live = models.BooleanField(default=False, editable=False)
+    online = models.BooleanField(null=True, blank=True, editable=False)
+    tracks = models.JSONField(default=list, blank=True, editable=False)
+    # When the media server last had the path live. Channels offline past the retention window
+    # leave the homepage list while keeping their direct URL.
     last_seen_at = models.DateTimeField(
         null=True, blank=True, editable=False, verbose_name=_("Last seen live")
     )
@@ -79,9 +87,8 @@ class Stream(models.Model):
 
     def save_overlay(self, fields: Iterable[str]) -> None:
         """
-        Saves the editorial `fields` that an organizer changed, and nothing else. What the check of
-        the media server recorded meanwhile, and the fields nobody changed, keep what the database
-        has, also where this copy is older. Two organizers saving the same field keep the later.
+        Save only the editorial fields changed by an organizer so concurrent poller updates and
+        edits to other fields remain intact.
         """
         changed = sorted(set(fields))
         if unexpected := set(changed) - self.EDITORIAL_FIELDS:
@@ -97,9 +104,73 @@ class Stream(models.Model):
         super().clean()
         self.display_name = self.display_name.strip()
         self.description = self.description.strip()
-        if self.pk:
+        if not self._state.adding:
             original = (
                 type(self).objects.filter(pk=self.pk).values_list("path_name", flat=True).first()
             )
             if original is not None and original != self.path_name:
                 raise ValidationError({"path_name": _("Stream path names are immutable.")})
+
+
+class PollerStatus(models.Model):
+    """Singleton row tracking the last successful MediaMTX poll and consecutive failures."""
+
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    observed_at = models.DateTimeField(null=True, blank=True)
+    last_attempt_at = models.DateTimeField(null=True, blank=True)
+    last_success_at = models.DateTimeField(null=True, blank=True)
+    last_error_at = models.DateTimeField(null=True, blank=True)
+    consecutive_failures = models.PositiveIntegerField(default=0)
+    failure_reason = models.CharField(max_length=32, blank=True, default="")
+
+    class Meta:
+        verbose_name = _("Poller status")
+        verbose_name_plural = _("Poller status")
+
+    def __str__(self) -> str:
+        return f"PollerStatus(observed_at={self.observed_at}, failures={self.consecutive_failures})"
+
+    @classmethod
+    def load(cls) -> PollerStatus | None:
+        return cls.objects.filter(pk=1).first()
+
+    @classmethod
+    def record_success(cls, started_at: datetime, observed_at: datetime) -> PollerStatus:
+        status, _ = cls.objects.update_or_create(
+            pk=1,
+            defaults={
+                "observed_at": observed_at,
+                "last_attempt_at": started_at,
+                "last_success_at": observed_at,
+                "last_error_at": None,
+                "consecutive_failures": 0,
+                "failure_reason": "",
+            },
+        )
+        return status
+
+    @classmethod
+    def record_failure(cls, reason: str, at: datetime) -> PollerStatus:
+        with transaction.atomic():
+            status = cls.objects.select_for_update().filter(pk=1).first()
+            if status is None:
+                return cls.objects.create(
+                    pk=1,
+                    last_attempt_at=at,
+                    last_error_at=at,
+                    consecutive_failures=1,
+                    failure_reason=reason,
+                )
+            status.last_attempt_at = at
+            status.last_error_at = at
+            status.consecutive_failures += 1
+            status.failure_reason = reason
+            status.save(
+                update_fields=[
+                    "last_attempt_at",
+                    "last_error_at",
+                    "consecutive_failures",
+                    "failure_reason",
+                ]
+            )
+            return status

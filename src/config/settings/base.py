@@ -27,15 +27,14 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     "axes",
     "accounts.apps.AccountsConfig",
-    "rest_framework",
-    "drf_spectacular",
-    "drf_spectacular_sidecar",
     "django_tailwind_cli",
     "health_check",
     "catalog.apps.CatalogConfig",
 ]
 
 MIDDLEWARE = [
+    # Must run before SecurityMiddleware so untrusted peers cannot spoof X-Forwarded-Proto.
+    "config.proxies.TrustedProxyMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
@@ -70,19 +69,6 @@ TEMPLATES = [
 ]
 
 DATABASES = {"default": env.db("DATABASE_URL", default=f"sqlite:///{BASE_DIR / 'db.sqlite3'}")}
-CACHES = {
-    "default": {
-        # django-redis, for its atomic locks and JSON-only serialization.
-        "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": env("REDIS_URL", default="redis://localhost:6379/0"),
-        "OPTIONS": {
-            "CLIENT_CLASS": "django_redis.client.DefaultClient",
-            "SERIALIZER": "django_redis.serializers.json.JSONSerializer",
-            "SOCKET_CONNECT_TIMEOUT": 2,
-            "SOCKET_TIMEOUT": 2,
-        },
-    }
-}
 
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
@@ -99,19 +85,15 @@ AUTHENTICATION_BACKENDS = [
 
 # Failed admin logins lock an account for the address they came from only. Someone who fails on
 # purpose with an organizer's username can't lock the organizer out elsewhere, and every address
-# gets five tries per account every fifteen minutes. The count is kept in the cache, in Redis in
-# production: while Redis is down, logins fail instead of going uncounted.
-AXES_HANDLER = "axes.handlers.cache.AxesCacheHandler"
+# gets five tries per account every fifteen minutes. Attempts live in PostgreSQL.
+AXES_HANDLER = "axes.handlers.database.AxesDatabaseHandler"
 AXES_FAILURE_LIMIT = 5
 AXES_COOLOFF_TIME = timedelta(minutes=15)
 AXES_LOCKOUT_PARAMETERS = [["username", "ip_address"]]
 AXES_RESET_ON_SUCCESS = True
 AXES_CLIENT_IP_CALLABLE = "config.proxies.client_ip_address"
-# The cache handler keeps no records for the admin to show, and needs none of django-axes' tables.
 AXES_ENABLE_ADMIN = False
-MIGRATION_MODULES = {"axes": None}
-# The reverse proxies whose X-Forwarded-For is trusted: the gateway of the compose network, which
-# the host's proxy reaches the published port through.
+# Reverse proxy IPs or CIDR ranges whose X-Forwarded-For and X-Forwarded-Proto headers are trusted.
 TRUSTED_PROXIES = env.list("TRUSTED_PROXIES", default=[])
 
 LANGUAGE_CODE = "hu"
@@ -150,54 +132,35 @@ MEDIAMTX_HLS_PUBLIC_BASE_URL = env(
 MEDIAMTX_HLS_CAPTURE_BASE_URL = env(
     "MEDIAMTX_HLS_CAPTURE_BASE_URL", default=MEDIAMTX_HLS_PUBLIC_BASE_URL
 )
+MEDIAMTX_HLS_VERIFY_TLS = env.bool("MEDIAMTX_HLS_VERIFY_TLS", default=MEDIAMTX_API_VERIFY_TLS)
+MEDIAMTX_HLS_CA_BUNDLE = env("MEDIAMTX_HLS_CA_BUNDLE", default=MEDIAMTX_API_CA_BUNDLE)
 MEDIAMTX_RTMP_PUBLIC_BASE_URL = env(
     "MEDIAMTX_RTMP_PUBLIC_BASE_URL", default="rtmps://streams.invalid"
 )
-# Timing of the status worker. It checks the media server every
-# MEDIAMTX_RECONCILE_INTERVAL_SECONDS, and a check has MEDIAMTX_RECONCILE_BUDGET_SECONDS in all,
-# however many pages the media server answers with: less than Celery's soft limit, which stops
-# the task (CELERY_TASK_SOFT_TIME_LIMIT). The catalog trusts a check for MEDIAMTX_FRESHNESS_SECONDS
-# and keeps it for MEDIAMTX_SNAPSHOT_RETENTION_SECONDS, which pages show as stale. Locks last longer
-# than a task can run (CELERY_TASK_TIME_LIMIT), so none expires under work that is still going on.
-# `catalog.checks` refuses settings that break these relations.
-MEDIAMTX_RECONCILE_INTERVAL_SECONDS = 10
-MEDIAMTX_RECONCILE_BUDGET_SECONDS = 6.0
-MEDIAMTX_RECONCILE_LOCK_SECONDS = 15
-MEDIAMTX_FRESHNESS_SECONDS = 15
+
+# Polling and thumbnail freshness settings.
+MEDIAMTX_RECONCILE_INTERVAL_SECONDS = env.int("MEDIAMTX_RECONCILE_INTERVAL_SECONDS", default=10)
+MEDIAMTX_RECONCILE_BUDGET_SECONDS = env.float("MEDIAMTX_RECONCILE_BUDGET_SECONDS", default=6.0)
+MEDIAMTX_FRESHNESS_SECONDS = env.int("MEDIAMTX_FRESHNESS_SECONDS", default=25)
 MEDIAMTX_SNAPSHOT_RETENTION_SECONDS = env.int("MEDIAMTX_SNAPSHOT_RETENTION_SECONDS", default=3_600)
+
+STREAM_THUMBNAIL_DIR = Path(
+    env("STREAM_THUMBNAIL_DIR", default=str(BASE_DIR / "var" / "thumbnails"))
+)
+STREAM_CAPTURE_TARGETS_FILE = Path(
+    env("STREAM_CAPTURE_TARGETS_FILE", default=str(BASE_DIR / "var" / "targets" / "targets.json"))
+)
 STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS = env.float(
     "STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS", default=5.0
 )
 STREAM_THUMBNAIL_REFRESH_SECONDS = env.int("STREAM_THUMBNAIL_REFRESH_SECONDS", default=60)
-STREAM_THUMBNAIL_CACHE_SECONDS = env.int("STREAM_THUMBNAIL_CACHE_SECONDS", default=604_800)
-STREAM_THUMBNAIL_LOCK_SECONDS = 12
-# The catalog leaves out a channel that hasn't been live for this many days, as test streams pile
-# up across events. Its page and address stay. 0 keeps every channel.
-STREAM_HIDE_OFFLINE_AFTER_DAYS = env.int("STREAM_HIDE_OFFLINE_AFTER_DAYS", default=14)
-STREAM_THUMBNAIL_SCAN_SECONDS = 15
-STREAM_THUMBNAIL_TASK_EXPIRES_SECONDS = 14
-# How many captures a scan queues: what the single capture worker manages before the next scan,
-# one capture at a time of up to STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS.
+STREAM_THUMBNAIL_CACHE_SECONDS = env.int("STREAM_THUMBNAIL_CACHE_SECONDS", default=180)
+STREAM_THUMBNAIL_SCAN_SECONDS = env.int("STREAM_THUMBNAIL_SCAN_SECONDS", default=15)
 STREAM_THUMBNAIL_CAPTURES_PER_SCAN = env.int("STREAM_THUMBNAIL_CAPTURES_PER_SCAN", default=3)
 
-REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework.authentication.SessionAuthentication",
-    ],
-    "DEFAULT_PERMISSION_CLASSES": [
-        "rest_framework.permissions.DjangoModelPermissionsOrAnonReadOnly"
-    ],
-    "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
-    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
-}
-SPECTACULAR_SETTINGS = {
-    "TITLE": "Streams API",
-    "DESCRIPTION": "Read-only stream listing with staff-managed display names.",
-    "VERSION": "1.0.0",
-    "OAS_VERSION": "3.1.0",
-    "SWAGGER_UI_DIST": "SIDECAR",
-    "SWAGGER_UI_FAVICON_HREF": f"{STATIC_URL.rstrip('/')}/catalog/favicon.svg",
-}
+# Channels not live for this many days leave the directory while keeping their direct URL.
+# Set 0 to keep every channel.
+STREAM_HIDE_OFFLINE_AFTER_DAYS = env.int("STREAM_HIDE_OFFLINE_AFTER_DAYS", default=14)
 
 
 def _origin(url: str) -> str:
@@ -221,7 +184,7 @@ def content_security_policy(static_url: str, hls_public_url: str) -> dict[str, l
         ],
         "style-src": [CSP.SELF, *([static_origin] if static_origin else [])],
         "font-src": [CSP.SELF, *([static_origin] if static_origin else [])],
-        "img-src": [CSP.SELF, "data:", *([static_origin] if static_origin else [])],
+        "img-src": [CSP.SELF, *([static_origin] if static_origin else [])],
         "connect-src": [CSP.SELF, *([hls_origin] if hls_origin else [])],
         "media-src": [CSP.SELF, "blob:", *([hls_origin] if hls_origin else [])],
         "worker-src": [CSP.SELF, "blob:"],
@@ -242,41 +205,4 @@ LOGGING = {
     },
     "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "verbose"}},
     "root": {"handlers": ["console"], "level": env("LOG_LEVEL", default="INFO")},
-}
-
-CELERY_BROKER_URL = env("CELERY_BROKER_URL", default="amqp://guest:guest@localhost:5672//")
-CELERY_RESULT_BACKEND = None
-CELERY_TASK_IGNORE_RESULT = True
-CELERY_TASK_SERIALIZER = "json"
-CELERY_ACCEPT_CONTENT = ["json"]
-CELERY_TIMEZONE = "UTC"
-CELERY_ENABLE_UTC = True
-CELERY_BROKER_TRANSPORT_OPTIONS = {"confirm_publish": True}
-CELERY_TASK_ACKS_LATE = True
-CELERY_TASK_CREATE_MISSING_QUEUE_TYPE = "quorum"
-CELERY_WORKER_PREFETCH_MULTIPLIER = 1
-CELERY_WORKER_DETECT_QUORUM_QUEUES = True
-CELERY_WORKER_ENABLE_REMOTE_CONTROL = False
-CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
-CELERY_TASK_ROUTES = {
-    "catalog.tasks.refresh_mediamtx_snapshot": {"queue": "status-quorum"},
-    "catalog.tasks.refresh_stream_thumbnail": {"queue": "thumbnails-quorum"},
-    "catalog.tasks.refresh_stream_thumbnails": {"queue": "status-quorum"},
-}
-CELERY_TASK_SOFT_TIME_LIMIT = 7
-CELERY_TASK_TIME_LIMIT = 9
-CELERY_BEAT_SCHEDULE = {
-    "refresh-mediamtx-snapshot": {
-        "task": "catalog.tasks.refresh_mediamtx_snapshot",
-        "schedule": MEDIAMTX_RECONCILE_INTERVAL_SECONDS,
-        "options": {"expires": 9.0, "queue": "status-quorum"},
-    },
-    "refresh-stream-thumbnails": {
-        "task": "catalog.tasks.refresh_stream_thumbnails",
-        "schedule": STREAM_THUMBNAIL_SCAN_SECONDS,
-        "options": {
-            "expires": STREAM_THUMBNAIL_TASK_EXPIRES_SECONDS,
-            "queue": "status-quorum",
-        },
-    },
 }

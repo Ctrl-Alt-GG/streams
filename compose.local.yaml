@@ -3,21 +3,18 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
-      target: web
     pull_policy: build
 
   web:
     build:
       context: .
       dockerfile: docker/Dockerfile
-      target: web
     pull_policy: build
 
-  worker:
+  poller:
     build:
       context: .
       dockerfile: docker/Dockerfile
-      target: worker
     pull_policy: build
     extra_hosts:
       - host.docker.internal:host-gateway
@@ -26,14 +23,6 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
-      target: worker
     pull_policy: build
     extra_hosts:
       - host.docker.internal:host-gateway
-
-  beat:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
-      target: beat
-    pull_policy: build

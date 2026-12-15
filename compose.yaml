@@ -1,20 +1,43 @@
-# The infrastructure services get only their own settings from .env, and the capture worker only
-# what capturing needs. The other application containers read all of .env.
+# Five-service deployment (four long-running containers) built from one image:
+# - postgres: database (on internal `backend` network only)
+# - setup: one-shot Django migrations
+# - web: Gunicorn WSGI server (reads thumbnails read-only)
+# - poller: polls MediaMTX into PostgreSQL and publishes live video targets
+# - capture: isolated PyAV/FFmpeg thumbnail worker on its own egress network with no DB or secrets
 
 networks:
   default:
-    # A fixed subnet, so that the gateway is known: the host's reverse proxy reaches the published
-    # port through it, and the web container trusts its X-Forwarded-For (TRUSTED_PROXIES). Pick
-    # another private /24 if this one is taken on the host, and set TRUSTED_PROXIES to match.
+    # Fixed subnet so the host reverse proxy reaches `web` through a known gateway IP
+    # (configured in TRUSTED_PROXIES). Pick another private /24 if this conflicts on the host.
     ipam:
       config:
         - subnet: 172.31.241.0/24
           gateway: 172.31.241.1
+  backend:
+    internal: true
+  poller_egress:
+  capture_egress:
+
+volumes:
+  capture_targets:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=10001,gid=10001,mode=0755"
+  thumbnails:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=64m,uid=10001,gid=10001,mode=0755"
 
 services:
   postgres:
     image: postgres:18
     restart: unless-stopped
+    networks:
+      - backend
     environment:
       - POSTGRES_USER
       - POSTGRES_PASSWORD
@@ -28,36 +51,11 @@ services:
       retries: 5
       start_period: 20s
 
-  redis:
-    image: redis:8.2
-    restart: unless-stopped
-    environment:
-      - REDIS_PASSWORD
-    command: ["/bin/sh", "-c", "exec redis-server --save '' --appendonly no --requirepass \"$$REDIS_PASSWORD\""]
-    healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  rabbitmq:
-    image: rabbitmq:4-management
-    restart: unless-stopped
-    environment:
-      - RABBITMQ_DEFAULT_USER
-      - RABBITMQ_DEFAULT_PASS
-    volumes:
-      - ./data/rabbitmq:/var/lib/rabbitmq
-    healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 6
-      start_period: 30s
-
   setup:
-    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams-web:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
+    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
     env_file: .env
+    networks:
+      - backend
     restart: "no"
     read_only: true
     tmpfs:
@@ -66,20 +64,26 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    command: ["/bin/sh", "-c", "python manage.py migrate --noinput"]
+    command: ["python", "manage.py", "migrate", "--noinput"]
     depends_on:
       postgres:
         condition: service_healthy
 
   web:
-    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams-web:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
+    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
     env_file: .env
     environment:
       TRUSTED_PROXIES: ${TRUSTED_PROXIES:-172.31.241.1}
+      STREAM_THUMBNAIL_DIR: /var/lib/streams/thumbnails
+    networks:
+      - default
+      - backend
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp:uid=10001,gid=10001,mode=1777
+    volumes:
+      - thumbnails:/var/lib/streams/thumbnails:ro
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -95,79 +99,67 @@ services:
     depends_on:
       setup:
         condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-      worker:
+      poller:
         condition: service_started
       capture:
         condition: service_started
-      beat:
-        condition: service_started
 
-  worker:
-    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams-worker:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
+  poller:
+    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
     env_file: .env
+    environment:
+      STREAM_CAPTURE_TARGETS_FILE: /var/lib/streams/targets/targets.json
+    networks:
+      - backend
+      - poller_egress
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp:uid=10001,gid=10001,mode=1777
+    volumes:
+      - capture_targets:/var/lib/streams/targets:rw
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
-    stop_grace_period: 30s
+    command: ["python", "manage.py", "run_poller"]
+    stop_grace_period: 15s
     depends_on:
       setup:
         condition: service_completed_successfully
-      redis:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
 
   capture:
-    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams-worker:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
-    # Decodes video that any publisher controls: no database, no other credentials.
+    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
+    # Untrusted video decoder: no database, no site secret key, no MediaMTX API credentials,
+    # and no network path to postgres, web, or poller.
     environment:
       - DJANGO_SETTINGS_MODULE=config.settings.capture
-      - REDIS_URL
-      - CELERY_BROKER_URL
       - MEDIAMTX_HLS_PUBLIC_BASE_URL
       - MEDIAMTX_HLS_CAPTURE_BASE_URL
+      - MEDIAMTX_HLS_VERIFY_TLS
+      - MEDIAMTX_HLS_CA_BUNDLE
       - STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS
       - STREAM_THUMBNAIL_REFRESH_SECONDS
       - STREAM_THUMBNAIL_CACHE_SECONDS
+      - STREAM_THUMBNAIL_SCAN_SECONDS
+      - STREAM_THUMBNAIL_CAPTURES_PER_SCAN
+      - STREAM_THUMBNAIL_DIR=/var/lib/streams/thumbnails
+      - STREAM_CAPTURE_TARGETS_FILE=/var/lib/streams/targets/targets.json
       - LOG_LEVEL
+    networks:
+      - capture_egress
     restart: unless-stopped
     read_only: true
     tmpfs:
       - /tmp:uid=10001,gid=10001,mode=1777
+    volumes:
+      - capture_targets:/var/lib/streams/targets:ro
+      - thumbnails:/var/lib/streams/thumbnails:rw
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     mem_limit: 512m
     pids_limit: 64
-    command: ["celery", "--app=config", "worker", "--loglevel=INFO", "--queues=thumbnails-quorum", "--concurrency=1", "--without-mingle", "--without-gossip"]
-    stop_grace_period: 30s
-    depends_on:
-      redis:
-        condition: service_healthy
-      rabbitmq:
-        condition: service_healthy
-
-  beat:
-    image: ghcr.io/${GHCR_NAMESPACE:-ctrl-alt-gg}/streams-beat:${APP_IMAGE_TAG:?set APP_IMAGE_TAG}
-    env_file: .env
-    restart: unless-stopped
-    read_only: true
-    tmpfs:
-      - /tmp:uid=10001,gid=10001,mode=1777
-    security_opt:
-      - no-new-privileges:true
-    cap_drop:
-      - ALL
-    depends_on:
-      setup:
-        condition: service_completed_successfully
-      rabbitmq:
-        condition: service_healthy
+    command: ["python", "manage.py", "run_capture"]
+    stop_grace_period: 15s

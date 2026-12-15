@@ -1,136 +1,110 @@
 # Streams
 
-Network-private Django directory for streams served by an external MediaMTX deployment.
-Catalog pages, publishing guidance, playback URLs, and read-only API endpoints are
-anonymous and require a private ingress, VPN, or equivalent network boundary.
-Staff-only API writes use the authenticated Django admin session.
+Network-private Django directory for live video and audio streams served by an external
+MediaMTX deployment. Catalog pages, publishing guidance, playback URLs, and read-only API
+endpoints are anonymous and require a private ingress, VPN, or equivalent network boundary.
+Staff-only API writes (`PATCH /api/v1/streams/<uuid>/`) and the OpenAPI schema (`/api/schema/`)
+use the authenticated Django admin session.
 
-MediaMTX 1.21 or newer is required. A missing `available` field is reported as an
-upstream schema error, retaining the last successful snapshot. Invalid or overlong
-publisher paths are skipped, so one publisher cannot take down the directory.
-Stream records and links survive disconnects. Administrators can hide channels
-from the stream list and unhide them; hiding a channel does not restrict playback at
-the media server. They can delete channels with the list's bulk action, while a
-recent, successful check of the media server confirms that their paths are gone
-and no other check is under way. Hidden channels have to be unhidden first, as the
-check leaves them out. After unhiding a channel, wait for a successful check
-that included it before trying to delete it. Incomplete listings, a missing
-health record and older snapshots cannot confirm absence.
+## Architecture
 
-When upgrading, block stream list action submissions at the private ingress
-(POST to `/admin/catalog/stream/`) before changing workers or web replicas.
-Keep this restriction until all replicas have been updated and the status
-worker has completed a successful check. Restore it before rolling back and
-keep it in place while any old replica remains. Leave the shared cache intact.
-A channel that hasn't been live for `STREAM_HIDE_OFFLINE_AFTER_DAYS` days (14 by
-default, 0 keeps every channel) leaves the catalog; its page and address stay.
+The stack deploys from a single OCI image (`ghcr.io/<owner>/streams`) as five Compose services
+(four long-running containers):
 
-## Static assets
+- **postgres**: PostgreSQL 18 storing channels, hidden paths, poller health, and `django-axes`
+  admin login lockout attempts. Attached only to the internal `backend` network.
+- **setup**: One-shot container running `manage.py migrate --noinput`.
+- **web**: Gunicorn WSGI server serving HTML pages, HTMX fragments, JSON API, WhiteNoise static
+  assets, and read-only WebP thumbnails from a shared 64 MB `tmpfs` volume.
+- **poller**: Runs `manage.py run_poller`, polling MediaMTX every 10 seconds within a 6-second
+  budget, updating PostgreSQL atomically, and publishing the live video target list to a shared
+  1 MB `tmpfs` volume.
+- **capture**: Runs `manage.py run_capture` with `config.settings.capture` (no database, no site
+  secret key, no MediaMTX API credentials) on an isolated `capture_egress` network with no route
+  to `postgres`, `web`, or `poller`. Reads live targets read-only and writes 640x360 WebP frames
+  to the `thumbnails` volume using hardened PyAV/FFmpeg options (`protocol_whitelist`, `tls_verify`,
+  `max_pixels`, single-threaded decode).
 
-Static assets use WhiteNoise and a local, hashed manifest. The web image builds
-Tailwind and runs `collectstatic`; Django serves `/static/` from that image.
-Route the entire application origin to the web container, including `/static/`.
-MinIO and its credentials are no longer needed. Existing MinIO data can be retained
-for rollback; the new stack does not delete it. Remove the old ingress mapping
-from `/static/` to MinIO when deploying this version.
+MediaMTX 1.21 or newer is required. A missing `available` field is reported as an upstream schema
+error while retaining the last successful snapshot. Invalid or overlong publisher paths are
+skipped.
 
-The pinned hls.js distribution (v1.7.4, with the optional source-map reference removed) and its license live under
-`src/catalog/static/catalog/js/`. Browser scripts are served by this application;
-the media server supplies HLS playlists and media only. Both video and audio use
-the bundled player; upstream HTML is never embedded. The CSP rejects frames,
-including frames from the catalog origin.
+Stream records and URLs survive disconnects. Organizers can feature a live channel on the
+homepage, hide channels from the directory (hiding does not restrict playback at MediaMTX), or
+delete channels with the admin list action. Deleting streams queries MediaMTX directly on demand
+and removes only channels that MediaMTX no longer reports as active or configured. Channels not
+live for `STREAM_HIDE_OFFLINE_AFTER_DAYS` days (14 by default, 0 keeps all) leave the directory
+list while keeping their direct URL.
 
-## Runtime and development
+## Static assets and frontend
 
-Copy `.env.example` to `.env` and set the credentials, hostnames, and MediaMTX
-endpoints. All entry points (`manage.py`, Celery, WSGI and ASGI) consistently default to
-production settings. Select `DJANGO_SETTINGS_MODULE=config.settings.development`
-for local development.
-The local debug settings accept only loopback hosts.
+Static assets use WhiteNoise with a compressed hashed manifest. The image builds frontend vendor
+bundles (`hls.js`, `htmx.org`, `idiomorph`, self-hosted Inter and JetBrains Mono variable fonts),
+compiles Hungarian translations, builds Tailwind CSS v4, and runs `collectstatic`. Route the
+entire application origin, including `/static/`, to the `web` container.
 
-Both development and production need a shared Redis cache and RabbitMQ broker.
-The status worker consumes `status-quorum`; the capture worker consumes
-`thumbnails-quorum` with one process and container memory/PID limits. Run both
-workers when developing outside Compose. Development settings do not provide
-cross-process status updates through a local in-memory cache.
+Both video and audio streams play through the bundled `hls.js` player without embedding upstream
+HTML. The Content-Security-Policy blocks frames, inline scripts, inline styles, `eval`, and
+`data:` images. Catalog and channel pages refresh smoothly in place every 10 seconds with HTMX
+and Idiomorph, updating live thumbnails automatically without reloading the page or interrupting
+active video/audio playback.
+
+## Local development
+
+Copy `.env.example` to `.env` and set your credentials, hostnames, and MediaMTX endpoints. All
+entry points default to production settings; select `config.settings.development` locally.
 
 ```sh
 uv sync --frozen
+npm ci
+npm run build:assets
 export DJANGO_SETTINGS_MODULE=config.settings.development
 uv run python manage.py migrate
 uv run python manage.py createsuperuser
-uv run python manage.py tailwind build
+uv run python manage.py compilemessages -l hu
+uv run python manage.py tailwind --settings=config.settings.development build --force
 uv run python manage.py collectstatic --noinput
 uv run python manage.py runserver
 ```
 
-The host reverse proxy must terminate TLS and preserve `X-Forwarded-Proto`.
-The application port is published to loopback only. Set `TIME_ZONE` for
-organizer-facing admin timestamps (defaults to Europe/Budapest).
+To poll MediaMTX and capture thumbnails locally outside Compose, run in separate terminals:
 
-Failed admin logins are counted by [django-axes](https://django-axes.readthedocs.io/)
-per username and client address: five failures lock that username for fifteen
-minutes, for that address only, so nobody can lock an organizer out from elsewhere.
-The client address is the last `X-Forwarded-For` entry on requests from
-`TRUSTED_PROXIES`, and the socket address otherwise. The host proxy reaches the
-published port through the gateway of the compose network, which has the fixed
-subnet `172.31.241.0/24`, so the default is its gateway `172.31.241.1`. If that
-subnet is taken on the host, change it in `compose.yaml` and set `TRUSTED_PROXIES`
-to the new gateway. The proxy must add the client address as the last
-`X-Forwarded-For` entry, as nginx's `$proxy_add_x_forwarded_for` does.
+```sh
+uv run python manage.py run_poller
+DJANGO_SETTINGS_MODULE=config.settings.capture uv run python manage.py run_capture
+```
 
-Compose passes `.env` to the application containers only. Postgres, Redis and
-RabbitMQ receive their own variables, and the capture worker, which decodes video
-from publishers, runs with `config.settings.capture`: no database, and only
-`REDIS_URL`, `CELERY_BROKER_URL`, the `MEDIAMTX_HLS_*` addresses, the
-`STREAM_THUMBNAIL_*` settings and `LOG_LEVEL`.
+## Reverse proxy and security
 
-A check of the media server has `MEDIAMTX_RECONCILE_BUDGET_SECONDS` (six) in all,
-however many pages of paths it reads, and ends before Celery stops the task. Each thumbnail scan queues at most
-`STREAM_THUMBNAIL_CAPTURES_PER_SCAN` captures (3 by default, what one capture worker
-manages between scans). Only the age of a captured frame determines whether
-it needs refreshing. Among due channels, the least recently captured or
-dispatched goes first, so that a broken stream cannot monopolize the worker.
-With 48 continuously due channels at the default capacity, a full rotation
-takes at least four minutes. `manage.py check` refuses
-addresses without a supported scheme and durations that contradict each other; the
-timing settings and how they relate are described in `config/settings/base.py`.
+The host reverse proxy must terminate TLS and forward `X-Forwarded-Proto` and `X-Forwarded-For`.
+The web container publishes port `8000` on loopback (`127.0.0.1:8000`) and reaches the host proxy
+through the fixed Compose bridge gateway `172.31.241.1` (`TRUSTED_PROXIES`, which accepts single
+IPs and CIDR ranges).
 
-Catalog and channel pages check the status every ten seconds. The grid checks
-`/catalog-state/` for changes to visible channels and their cards. It reloads
-when a channel appears or goes away, or when a fresh status check reports a
-card change. Other clients can continue to use `/api/v1/streams/`. Roll out
-the new route on all replicas before switching the page and its hashed script
-together. Roll them back together and leave the route available to open tabs.
-A channel page reloads only for a status change that a fresh check confirms, so
-playback continues while the status source is briefly unavailable, for example
-during a Redis restart. A new display name appears in place; a new description
-waits for the next visit while the player is on the page. When playback fails, the
-player tries the stream again with exponential backoff and keeps playing audio that
-was started once the stream is back; the page reloads only when a fresh check
-confirms that the channel went offline.
+`TrustedProxyMiddleware` strips `X-Forwarded-Proto` from any direct peer outside `TRUSTED_PROXIES`
+so unencrypted peers cannot bypass HTTPS redirects on `/admin/`, and logs a warning if an
+untrusted peer sends `X-Forwarded-For`.
 
-The publishing guide shows credential placeholders; actual credentials come from
-the event organizer. Special characters in RTMP
-query credentials must be URL-encoded, as described in the
-[MediaMTX authentication documentation](https://mediamtx.org/docs/features/authentication).
+Failed admin logins are limited by `django-axes` per username and client IP (5 failures lock that
+username for that IP for 15 minutes), stored in PostgreSQL.
+
+For additional defense in depth on the host firewall, restrict egress from the `capture_egress`
+Docker bridge so the `capture` container can reach only the MediaMTX HLS host and port.
 
 ## Internal access
 
-Other services, such as the event signage, should read the API through the public
-HTTPS address, for example `https://streams.example.com/api/v1`. That works with
-all of the security settings above. To serve the API to containers on the same
-host over the Docker network instead:
+Other services on the same host (such as Ctrl-Alt-GG Signage) should prefer the public HTTPS API
+(`https://streams.example.com/api/v1`). To reach `web` over an internal Docker network instead:
 
-1. Create a shared network with `docker network create streams-internal`, and
-   attach the web service to it in a `compose.override.yaml` with an alias that
-   the other stack can resolve:
+1. Create a shared network with `docker network create streams-internal`, and attach `web` to it
+   in `compose.override.yaml`:
 
    ```yaml
    services:
      web:
        networks:
          default:
+         backend:
          streams-internal:
            aliases: [streams-web]
    networks:
@@ -139,48 +113,31 @@ host over the Docker network instead:
    ```
 
 2. Add `streams-web` to `DJANGO_ALLOWED_HOSTS`.
-3. Set `DJANGO_SECURE_REDIRECT_EXEMPT=^api/v1/,^streams/[^/]+/thumbnail/`, so that
-   the API and thumbnails answer plain HTTP instead of redirecting to HTTPS. The
-   admin still redirects.
-
-The other stack then uses `http://streams-web:8000/api/v1`. That traffic is not
-encrypted: any container on `streams-internal` can read and alter it.
+3. Set `DJANGO_SECURE_REDIRECT_EXEMPT=^api/v1/,^streams/[^/]+/thumbnail/` so API and thumbnail
+   requests answer over plain HTTP while `/admin/` still redirects to HTTPS.
 
 ## Checks
 
 ```sh
 uv run ruff check .
 uv run ruff format --check .
-uv run python manage.py check --settings=config.settings.test
-uv run python manage.py makemigrations --check --dry-run --settings=config.settings.test
+uv run python manage.py check --settings=config.settings.development
+uv run python manage.py makemigrations --check --dry-run --settings=config.settings.development
 uv run python manage.py test catalog --settings=config.settings.test
-node --test scripts/*.test.cjs
+npm test
 ```
 
-Tests tagged `integration` need PostgreSQL and Redis, for concurrent writes, locks
-between processes and migrations of existing rows. `DATABASE_URL` names a server the
-tests may create a database on, and `REDIS_URL` a Redis database they may empty:
+PostgreSQL integration tests (concurrent writes, advisory locks, and migrations):
 
 ```sh
-uv run python manage.py test catalog --tag integration --settings=config.settings.integration
+DATABASE_URL=postgres://streams:streams@localhost:5432/streams \
+  uv run python manage.py test catalog --tag integration --settings=config.settings.integration
 ```
 
-Tests tagged `browser` run the player in Chromium against streams they encode
-themselves, VP9 and Opus in fMP4 segments as the media server serves HLS: video,
-starting audio, recovering after the stream failed, and going back to a page.
-They run with `STREAMS_BROWSER_TESTS=1`, after `uv run playwright install chromium`:
+Headless Chromium browser tests (requires `uv run playwright install chromium` and built assets):
 
 ```sh
 STREAMS_BROWSER_TESTS=1 uv run python manage.py test catalog --tag browser --settings=config.settings.test
 ```
 
-CI also runs `manage.py check --deploy --fail-level WARNING` with the production
-settings and placeholder values for their required variables.
-
-The other tests use in-memory SQLite and an isolated in-memory cache, and skip the
-integration and browser tests; deployed processes use Redis. Public cache reads degrade to unknown status and fallback thumbnails when
-Redis is unreachable; login limits and worker locks retain strict failure
-behavior: admin logins fail while Redis is down. Removing staff status immediately revokes API editing even if a user
-retains a model permission and an existing session. Image publishing waits for these checks. Playback from the real MediaMTX server,
-with the codecs publishers send, still needs that server and valid publisher
-credentials.
+CI also runs `manage.py check --deploy --fail-level WARNING` with production settings.

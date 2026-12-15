@@ -1,7 +1,10 @@
 """
-The check of the media server: which paths the catalog has, what they carry, and which are live.
-It records what it found in the database first, and publishes it to the cache only after that
-succeeded, so that a failed check leaves the last complete one in place.
+MediaMTX polling and PostgreSQL reconciliation.
+
+Each poll fetches active and configured paths within `MEDIAMTX_RECONCILE_BUDGET_SECONDS`,
+persists live status and track metadata atomically into PostgreSQL without touching editorial
+fields (`display_name`, `description`, `is_featured`), and writes the live video target file
+consumed read-only by the isolated `capture` worker.
 """
 
 import logging
@@ -11,14 +14,14 @@ from datetime import datetime
 from typing import Literal
 
 import httpx
-from celery.exceptions import SoftTimeLimitExceeded
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from pydantic import ValidationError
 
-from catalog.models import BlockedPath, Stream
-from catalog.services.cache import reconcile_lock
-from catalog.services.media import media_kind_from_tracks
+from catalog.models import BlockedPath, PollerStatus, Stream
+from catalog.services.locks import reconcile_lock
+from catalog.services.media import effective_media_kind, media_kind_from_tracks
 from catalog.services.mediamtx import (
     ActivePath,
     ConfiguredPath,
@@ -29,24 +32,22 @@ from catalog.services.observations import (
     FailureReason,
     Observation,
     PathObservation,
-    publish_observation,
-    record_attempt,
-    record_failure,
-    record_success,
+    serialize_tracks,
     utc_now,
 )
 from catalog.services.playback import is_safe_path
+from catalog.services.thumbnails import CaptureTarget, write_capture_targets
 
 logger = logging.getLogger(__name__)
 
 ReconcileOutcome = Literal["refreshed", "locked", "failed"]
 
-# Paths of MediaMTX's configuration that only hold settings for other paths.
-_SETTINGS_PATHS = {"all", "all_others"}
+# MediaMTX configuration entries that only hold defaults for other paths.
+SETTINGS_PATHS = frozenset({"all", "all_others"})
 
 
 def failure_reason(error: Exception) -> FailureReason:
-    if isinstance(error, httpx.TimeoutException | SoftTimeLimitExceeded):
+    if isinstance(error, httpx.TimeoutException):
         return "timeout"
     if isinstance(error, httpx.HTTPStatusError):
         return "auth" if error.response.status_code in {401, 403} else "server"
@@ -60,13 +61,13 @@ def failure_reason(error: Exception) -> FailureReason:
 def observe(
     active_paths: list[ActivePath], configured_paths: list[ConfiguredPath], observed_at: datetime
 ) -> Observation:
-    """The catalog's paths in the media server's answers: what is live, and what is configured."""
+    """Build a snapshot of catalog paths from MediaMTX active and configured path lists."""
     active_by_name = {path.name: path for path in active_paths}
     names = set(active_by_name)
     names.update(
         path.name
         for path in configured_paths
-        if not path.name.startswith("~") and path.name not in _SETTINGS_PATHS
+        if not path.name.startswith("~") and path.name not in SETTINGS_PATHS
     )
     excluded = set(BlockedPath.objects.values_list("path_name", flat=True))
     names.difference_update(excluded)
@@ -87,38 +88,116 @@ def observe(
             if path
             else PathObservation(available=False, online=False)
         )
-    return Observation(observed_at=observed_at, paths=paths, excluded_paths=excluded | unsafe_names)
+    return Observation(observed_at=observed_at, paths=paths)
 
 
-def record_observation(observation: Observation) -> None:
+def record_observation(
+    observation: Observation, *, started_at: datetime | None = None
+) -> list[CaptureTarget]:
     """
-    The database's part of a check: a stream for every new path, and the observed fields of the
-    others, which are the media kind and when the path was last live. It writes nothing else, so
-    the organizers' fields keep what they saved meanwhile.
+    Persist an observation into PostgreSQL atomically: create missing channels, update only
+    changed observed fields (`media_kind`, `is_live`, `online`, `tracks`), advance `last_seen_at`
+    for live channels, and update `PollerStatus`. Never touches organizer editorial fields.
     """
+    observed_names = list(observation.paths)
     kinds = {name: media_kind_from_tracks(path.tracks) for name, path in observation.paths.items()}
+    serialized_tracks = {
+        name: serialize_tracks(path.tracks) for name, path in observation.paths.items()
+    }
     live_names = [name for name, path in observation.paths.items() if path.available]
+    live_targets: list[CaptureTarget] = []
+
     with transaction.atomic():
-        records = Stream.objects.order_by().only("id", "path_name", "media_kind")
-        streams = records.in_bulk(kinds, field_name="path_name")
-        missing = [name for name in kinds if name not in streams]
+        query = Q(is_live=True)
+        if observed_names:
+            query |= Q(path_name__in=observed_names)
+        existing_records = list(
+            Stream.objects.filter(query)
+            .order_by()
+            .only("id", "path_name", "media_kind", "is_live", "online", "tracks")
+        )
+        streams = {stream.path_name: stream for stream in existing_records}
+
+        missing = [name for name in observed_names if name not in streams]
         if missing:
             Stream.objects.bulk_create(
-                [Stream(path_name=name, media_kind=kinds[name]) for name in missing],
+                [
+                    Stream(
+                        path_name=name,
+                        media_kind=kinds[name],
+                        is_live=observation.paths[name].available,
+                        online=observation.paths[name].online,
+                        tracks=serialized_tracks[name],
+                        last_seen_at=(
+                            observation.observed_at if observation.paths[name].available else None
+                        ),
+                    )
+                    for name in missing
+                ],
                 ignore_conflicts=True,
             )
-            # Another writer may have created one of these paths after the initial read.
-            streams.update(records.in_bulk(missing, field_name="path_name"))
+            streams.update(
+                Stream.objects.order_by()
+                .only("id", "path_name", "media_kind", "is_live", "online", "tracks")
+                .in_bulk(missing, field_name="path_name")
+            )
 
-        changed_kinds = []
+        changed_streams: list[Stream] = []
+        changed_fields: set[str] = set()
         for name, stream in streams.items():
-            kind = kinds[name]
-            if kind != Stream.MediaKind.UNKNOWN and stream.media_kind != kind:
-                stream.media_kind = kind
-                changed_kinds.append(stream)
-        if changed_kinds:
-            Stream.objects.bulk_update(changed_kinds, ["media_kind"])
-        Stream.objects.filter(path_name__in=live_names).update(last_seen_at=observation.observed_at)
+            path = observation.paths.get(name)
+            if path is None:
+                # Previously live channel is now absent or hidden; clear its live state.
+                if stream.is_live or stream.online is not False or stream.tracks:
+                    stream.is_live = False
+                    stream.online = False
+                    stream.tracks = []
+                    changed_streams.append(stream)
+                    changed_fields.update({"is_live", "online", "tracks"})
+                continue
+
+            new_kind = kinds[name]
+            new_is_live = path.available
+            new_online = path.online
+            new_tracks = serialized_tracks[name]
+            row_changed = False
+
+            if new_kind != Stream.MediaKind.UNKNOWN and stream.media_kind != new_kind:
+                stream.media_kind = new_kind
+                changed_fields.add("media_kind")
+                row_changed = True
+            if stream.is_live != new_is_live:
+                stream.is_live = new_is_live
+                changed_fields.add("is_live")
+                row_changed = True
+            if stream.online != new_online:
+                stream.online = new_online
+                changed_fields.add("online")
+                row_changed = True
+            if stream.tracks != new_tracks:
+                stream.tracks = new_tracks
+                changed_fields.add("tracks")
+                row_changed = True
+            if row_changed:
+                changed_streams.append(stream)
+
+            if new_is_live and effective_media_kind(stream.media_kind, path) != "audio":
+                live_targets.append(CaptureTarget(stream_id=str(stream.pk), path_name=name))
+
+        if changed_streams:
+            Stream.objects.bulk_update(changed_streams, sorted(changed_fields))
+        if live_names:
+            Stream.objects.filter(path_name__in=live_names).update(
+                last_seen_at=observation.observed_at
+            )
+
+        PollerStatus.record_success(
+            started_at=started_at or observation.observed_at,
+            observed_at=observation.observed_at,
+        )
+
+    live_targets.sort(key=lambda item: item.stream_id)
+    return live_targets
 
 
 def reconcile_media_server(
@@ -128,26 +207,23 @@ def reconcile_media_server(
     clock: Callable[[], float] = time.monotonic,
 ) -> ReconcileOutcome:
     """
-    Checks the media server, unless another check is under way. The whole check has
-    MEDIAMTX_RECONCILE_BUDGET_SECONDS, however many pages the media server answers with.
+    Poll MediaMTX within `MEDIAMTX_RECONCILE_BUDGET_SECONDS`, commit changes atomically to
+    PostgreSQL, and publish the live video target list for the isolated capture worker.
     """
     with reconcile_lock() as acquired:
         if not acquired:
             return "locked"
         started_at = now()
-        record_attempt(started_at)
         try:
             deadline = clock() + settings.MEDIAMTX_RECONCILE_BUDGET_SECONDS
             with client_factory() as client:
                 active_paths = client.list_active_paths(deadline=deadline)
                 configured_paths = client.list_configured_paths(deadline=deadline)
             observation = observe(active_paths, configured_paths, now())
-            record_observation(observation)
-            publish_observation(observation)
-            record_success(observation.observed_at)
-        except Exception as error:  # Celery must wait for the next scheduled check.
+            live_targets = record_observation(observation, started_at=started_at)
+        except Exception as error:
             reason = failure_reason(error)
-            record_failure(reason, now())
+            PollerStatus.record_failure(reason, now())
             logger.warning(
                 "mediamtx_reconcile_failed reason=%s exception=%s message=%s",
                 reason,
@@ -156,9 +232,16 @@ def reconcile_media_server(
                 exc_info=reason == "unknown",
             )
             return "failed"
+
+        try:
+            write_capture_targets(live_targets)
+        except OSError as error:
+            logger.warning("capture_targets_write_failed error=%s", error)
+
         logger.info(
-            "mediamtx_reconcile_success path_count=%d duration_seconds=%.3f",
+            "mediamtx_reconcile_success path_count=%d live_video_targets=%d duration_seconds=%.3f",
             len(observation.paths),
+            len(live_targets),
             (now() - started_at).total_seconds(),
         )
         return "refreshed"

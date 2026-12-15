@@ -1,29 +1,24 @@
 from unittest.mock import patch
 
+import httpx
 from django.contrib import admin
 from django.contrib.admin.models import DELETION, LogEntry
 from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
-from django.core.cache import cache
 from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 
 from catalog.admin import StreamAdmin
 from catalog.models import BlockedPath, Stream
-from catalog.services.cache import reconcile_lock
 from catalog.services.catalog import CatalogService
-from catalog.services.observations import HEALTH_KEY, OBSERVATION_KEY, record_failure, utc_now
+from catalog.services.mediamtx import ConfiguredPath
 from catalog.services.streams import delete_absent_streams
-from catalog.tests.support import MediaServerMixin
+from catalog.tests.support import FakeMediaServer, MediaServerMixin, live_video
 
 
-# The admin is in LANGUAGE_CODE, as i18n_patterns doesn't cover it.
 @override_settings(LANGUAGE_CODE="en")
 class StreamAdminTests(MediaServerMixin, TestCase):
     changelist = "admin:catalog_stream_changelist"
-
-    def setUp(self):
-        cache.clear()
 
     def run_action(self, action, streams):
         return self.client.post(
@@ -54,61 +49,68 @@ class StreamAdminTests(MediaServerMixin, TestCase):
             response = self.client.get(reverse(self.changelist))
         self.assertContains(response, '<td class="field-status">Live</td>', html=True)
 
-    def test_deleting_a_stream_needs_a_recent_check_that_its_path_is_gone(self):
-        stream = Stream.objects.create(path_name="live/absent")
+    def test_hide_streams_uses_single_bulk_insert_without_n_plus_one(self):
+        streams = [Stream.objects.create(path_name=f"live/ch-{i}") for i in range(10)]
+        owner = self.organizer()
+        self.client.force_login(owner)
+        model_admin = StreamAdmin(Stream, admin.site)
+        request = RequestFactory().post("/admin/")
+        request.user = owner
+        with (
+            patch.object(model_admin, "message_user"),
+            self.assertNumQueries(2),
+        ):
+            model_admin.hide_streams(request, Stream.objects.filter(pk__in=[s.pk for s in streams]))
+        self.assertEqual(
+            BlockedPath.objects.filter(path_name__in=[s.path_name for s in streams]).count(), 10
+        )
 
-        def deletable():
-            outcome = delete_absent_streams([stream.pk])
-            return not isinstance(outcome, str) and stream in outcome.absent
-
-        self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        self.reconcile([stream.path_name])
-        self.assertFalse(deletable())
-        self.reconcile([])
-        record_failure("timeout", utc_now())
-        self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        self.reconcile([])
-        with self.settings(MEDIAMTX_FRESHNESS_SECONDS=0):
-            self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        BlockedPath.objects.create(path_name=stream.path_name)
-        self.assertFalse(deletable())
-        BlockedPath.objects.all().delete()
-        self.assertTrue(deletable())
-        self.assertFalse(Stream.objects.exists())
-
-    def test_nothing_is_deleted_while_the_media_server_is_being_checked(self):
-        absent = Stream.objects.create(path_name="live/absent")
-        self.reconcile([])
-        self.client.force_login(self.organizer())
-        with reconcile_lock() as acquired:
-            self.assertTrue(acquired)
-            response = self.run_action("delete_absent_streams", [absent])
-        self.assertTrue(Stream.objects.filter(pk=absent.pk).exists())
-        self.assertContains(response, "the media server is being checked right now")
-
-    def test_bulk_delete_removes_only_streams_the_media_server_no_longer_has(self):
+    def test_deleting_a_stream_queries_mediamtx_directly_on_demand(self):
         present = Stream.objects.create(path_name="live/present")
         absent = Stream.objects.create(path_name="live/absent")
-        hidden = Stream.objects.create(path_name="live/hidden")
-        BlockedPath.objects.create(path_name=hidden.path_name)
-        self.client.force_login(self.organizer())
-        selection = [present, absent, hidden]
-        response = self.run_action("delete_absent_streams", selection)
+        configured = Stream.objects.create(path_name="live/configured")
+
+        failing = FakeMediaServer(error=httpx.ConnectError("down"))
+        self.assertEqual(
+            delete_absent_streams([present.pk, absent.pk], client_factory=lambda: failing),
+            "unconfirmed",
+        )
         self.assertEqual(Stream.objects.count(), 3)
-        self.assertContains(response, "Nothing was deleted")
-        self.reconcile([present.path_name])
-        response = self.run_action("delete_absent_streams", selection)
+
+        server = FakeMediaServer(
+            active=[live_video(present.path_name)],
+            configured=[ConfiguredPath(name=configured.path_name)],
+        )
+        groups = delete_absent_streams(
+            [present.pk, absent.pk, configured.pk], client_factory=lambda: server
+        )
+        self.assertEqual(groups.absent, (absent,))
+        self.assertCountEqual(groups.published, (present, configured))
         self.assertEqual(
             sorted(Stream.objects.values_list("path_name", flat=True)),
-            ["live/hidden", "live/present"],
+            ["live/configured", "live/present"],
         )
+
+    def test_bulk_delete_action_logs_deletions_and_reports_kept_channels(self):
+        present = Stream.objects.create(path_name="live/present")
+        absent = Stream.objects.create(path_name="live/absent")
+        self.client.force_login(self.organizer())
+
+        failing = FakeMediaServer(error=httpx.ConnectError("unreachable"))
+        with patch("catalog.services.streams.MediaMTXClient", return_value=failing):
+            response = self.run_action("delete_absent_streams", [present, absent])
+        self.assertEqual(Stream.objects.count(), 2)
+        self.assertContains(response, "Nothing was deleted")
+
+        server = FakeMediaServer(active=[live_video(present.path_name)])
+        with patch("catalog.services.streams.MediaMTXClient", return_value=server):
+            response = self.run_action("delete_absent_streams", [present, absent])
+        self.assertEqual(list(Stream.objects.values_list("path_name", flat=True)), ["live/present"])
         self.assertEqual(
             [str(message) for message in response.context["messages"]],
             [
                 "Deleted 1 stream.",
                 "Kept, as the media server still has them: present",
-                "Kept, as hidden streams aren't checked on the media server: hidden. "
-                "Unhide them, then delete them after the next check.",
             ],
         )
         self.assertTrue(
@@ -117,7 +119,6 @@ class StreamAdminTests(MediaServerMixin, TestCase):
 
     def test_a_stream_is_deleted_from_the_list_only(self):
         stream = Stream.objects.create(path_name="live/absent")
-        self.reconcile([])
         model_admin = StreamAdmin(Stream, admin.site)
         request = RequestFactory().get("/admin/")
         request.user = self.organizer()
@@ -152,7 +153,7 @@ class StreamAdminTests(MediaServerMixin, TestCase):
         self.assertContains(response, "Selected streams are no longer hidden.")
         self.assertEqual(CatalogService().get(stream.id)[1].path_name, stream.path_name)
 
-    def test_unhiding_a_live_stream_cannot_destroy_its_address_or_editorial_fields(self):
+    def test_hidden_live_stream_is_not_deleted_while_mediamtx_still_has_it(self):
         stream = Stream.objects.create(
             path_name="live/secret", display_name="Main stage", description="Final at 18:00"
         )
@@ -161,60 +162,17 @@ class StreamAdminTests(MediaServerMixin, TestCase):
         self.reconcile([stream.path_name])
         for url in (reverse("catalog:home"), reverse("catalog-api:stream-list")):
             self.assertNotContains(self.client.get(url), stream.path_name)
-        self.run_action("unhide_streams", [stream])
-        response = self.run_action("delete_absent_streams", [stream])
-        self.assertContains(response, "left out of the last check")
-        self.reconcile([stream.path_name])
+
+        present_server = FakeMediaServer(active=[live_video(stream.path_name)])
+        with patch("catalog.services.streams.MediaMTXClient", return_value=present_server):
+            response = self.run_action("delete_absent_streams", [stream])
+        self.assertContains(response, "the media server still has them")
         stream.refresh_from_db()
         self.assertEqual(
             (stream.display_name, stream.description), ("Main stage", "Final at 18:00")
         )
-        self.assertFalse(LogEntry.objects.filter(action_flag=DELETION).exists())
-        self.reconcile([])
-        self.run_action("delete_absent_streams", [stream])
+
+        empty_server = FakeMediaServer()
+        with patch("catalog.services.streams.MediaMTXClient", return_value=empty_server):
+            self.run_action("delete_absent_streams", [stream])
         self.assertFalse(Stream.objects.exists())
-
-    def test_a_direct_change_to_a_hidden_path_does_not_confirm_absence(self):
-        stream = Stream.objects.create(path_name="live/main")
-        self.client.force_login(self.organizer())
-        self.client.post(reverse("admin:catalog_blockedpath_add"), {"path_name": stream.path_name})
-        blocked = BlockedPath.objects.get(path_name=stream.path_name)
-        self.reconcile([stream.path_name])
-        self.client.post(
-            reverse("admin:catalog_blockedpath_change", args=[blocked.pk]), {"path_name": "other"}
-        )
-        self.assertFalse(BlockedPath.objects.filter(path_name=stream.path_name).exists())
-        self.run_action("delete_absent_streams", [stream])
-        self.assertTrue(Stream.objects.filter(pk=stream.pk).exists())
-
-    def test_an_incomplete_publication_cannot_authorize_deletion(self):
-        stream = Stream.objects.create(path_name="live/missing")
-        self.reconcile([])
-        snapshot = cache.get(OBSERVATION_KEY)
-        health = cache.get(HEALTH_KEY)
-        record_failure("timeout", utc_now())
-        cache.delete(HEALTH_KEY)
-        self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        other_time = utc_now().isoformat()
-        for bad_health in (
-            {},
-            "bad",
-            {**health, "last_attempt_at": other_time},
-            {**health, "last_success_at": other_time},
-            {**health, "last_error_at": other_time},
-            {**health, "consecutive_failures": 1},
-        ):
-            with self.subTest(health=bad_health):
-                cache.set(HEALTH_KEY, bad_health)
-                self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        cache.set(HEALTH_KEY, health)
-        for bad_snapshot in (
-            None,
-            {},
-            {k: v for k, v in snapshot.items() if k != "excluded_paths"},
-            {**snapshot, "excluded_paths": "bad"},
-        ):
-            with self.subTest(snapshot=bad_snapshot):
-                cache.set(OBSERVATION_KEY, bad_snapshot)
-                self.assertEqual(delete_absent_streams([stream.pk]), "unconfirmed")
-        self.assertTrue(Stream.objects.filter(pk=stream.pk).exists())

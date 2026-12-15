@@ -1,9 +1,9 @@
 """
-Checks of the settings that the catalog depends on together: the addresses it builds links and
-requests from, and the durations whose relations keep the worker's checks, locks and caches
-consistent (see the timing settings in `config.settings.base`).
+System checks for catalog settings: endpoint URLs, positive durations, retention, and
+trusted proxy network syntax.
 """
 
+import ipaddress
 from urllib.parse import urlsplit
 
 from django.conf import settings
@@ -26,30 +26,10 @@ _POSITIVE = (
     "STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS",
     "STREAM_THUMBNAIL_REFRESH_SECONDS",
     "STREAM_THUMBNAIL_CACHE_SECONDS",
+    "STREAM_THUMBNAIL_SCAN_SECONDS",
     "STREAM_THUMBNAIL_CAPTURES_PER_SCAN",
 )
-# (shorter, longer, why): `shorter` has to be less than `longer`.
 _ORDER = (
-    (
-        "MEDIAMTX_RECONCILE_BUDGET_SECONDS",
-        "CELERY_TASK_SOFT_TIME_LIMIT",
-        "A check of the media server has to end before Celery stops it.",
-    ),
-    (
-        "STREAM_THUMBNAIL_CAPTURE_TIMEOUT_SECONDS",
-        "CELERY_TASK_SOFT_TIME_LIMIT",
-        "A capture has to give up before Celery stops it.",
-    ),
-    (
-        "CELERY_TASK_TIME_LIMIT",
-        "MEDIAMTX_RECONCILE_LOCK_SECONDS",
-        "The lock of a check has to outlast the task, or two checks could overlap.",
-    ),
-    (
-        "CELERY_TASK_TIME_LIMIT",
-        "STREAM_THUMBNAIL_LOCK_SECONDS",
-        "The lock of a capture has to outlast the task, or two captures could overlap.",
-    ),
     (
         "MEDIAMTX_RECONCILE_INTERVAL_SECONDS",
         "MEDIAMTX_FRESHNESS_SECONDS",
@@ -58,7 +38,7 @@ _ORDER = (
     (
         "MEDIAMTX_FRESHNESS_SECONDS",
         "MEDIAMTX_SNAPSHOT_RETENTION_SECONDS",
-        "A check would be gone before it counted as stale.",
+        "A check would expire before it counted as stale.",
     ),
 )
 
@@ -99,4 +79,14 @@ def check_streams_settings(app_configs=None, **kwargs) -> list[Error]:
                 id="streams.E004",
             )
         )
+    for entry in settings.TRUSTED_PROXIES:
+        try:
+            ipaddress.ip_network(entry.strip(), strict=False)
+        except ValueError:
+            errors.append(
+                Error(
+                    f"TRUSTED_PROXIES entry {entry!r} is not a valid IP address or CIDR network.",
+                    id="streams.E005",
+                )
+            )
     return errors
